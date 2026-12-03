@@ -1,8 +1,12 @@
 name: ci
 
+# One Linux job: the public-text and secret checks (they need the repository history and a secret), the API check against the newest
+# release tag, the kit pin and the shared conformance cases, and the tests on the current Go release. The rest (lint with staticcheck
+# and govulncheck, Go 1.24 to 1.27 and the race detector, macOS and Windows) runs on self-hosted test machines and reports as commit
+# statuses (`matrix/*`).
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci-check/**']
   pull_request:
 
 permissions:
@@ -16,46 +20,36 @@ defaults:
   run:
     shell: bash
 
-# Every step that loops over modules covers each directory that holds a go.mod.
 jobs:
-  # Formatting, static analysis, vulnerability scan and the public-repository guards.
-  # It runs on Go 1.26, the newest Go this pinned staticcheck v0.8.1 has been
-  # checked with; the test job covers 1.27.
-  lint:
+  quick:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ONEYAML_KIT: ${{ github.workspace }}/oneyaml-kit
+      ONEYAML_YTS_DIR: ${{ github.workspace }}/oneyaml-kit/suites/yaml-test-suite/data-2022-01-17
+      ONEYAML_YTS_CORRECTIONS: ${{ github.workspace }}/oneyaml-kit/suites/yaml-test-suite/corrections.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      # The test cases shared with the other oneyaml libraries (the kit) and the yaml-test-suite data inside it. The kit is checked out at a
+      # fixed commit, so a change in the kit cannot turn this job red by itself; move the commit on purpose.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: recursive-ai-oss/oneyaml-kit
+          ref: 1c79660fdd218b7d7585ad7940d36768fe48d15d # oneyaml-kit main, 2026-10-17
+          path: oneyaml-kit
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
           cache-dependency-path: |
             go.mod
             tools/go.mod
-      - name: gofmt
-        run: |
-          out=$(gofmt -l .)
-          if [ -n "$out" ]; then echo "gofmt would change:"; echo "$out"; exit 1; fi
-      - name: go vet
-        run: |
-          for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
-            echo "== $m"; (cd "$m" && go vet ./...)
-          done
-      - name: staticcheck
-        run: |
-          go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
-          for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
-            echo "== $m"; (cd "$m" && staticcheck ./...)
-          done
-      - name: govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
-          for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
-            echo "== $m"; (cd "$m" && govulncheck ./...)
-          done
+            bench/go.sum
       - name: Pushed range
         id: range
         env:
@@ -107,148 +101,18 @@ jobs:
         env:
           RANGE: ${{ steps.range.outputs.range }}
         run: go run ./cmd/secretscan -range "$RANGE"
-
-  # The API of the library packages against the newest release tag. While that tag
-  # is v0 it only reports; from v1 on an incompatible change fails the job. Needs
-  # the tags, so the checkout is complete.
-  api:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.26'
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            tools/go.mod
       - name: API compatibility
         run: tools/apicheck
-
-  # The kit revision named in the documentation's generated conformance regions
-  # must be the kit the conformance job checks out. It fails after the pin moves
-  # until the regions are regenerated from a run on that kit.
-  conformance-pin:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.26'
-          cache: true
-          cache-dependency-path: tools/go.mod
       - name: Kit revision in the documentation matches the pin
         working-directory: tools
         run: go run ./cmd/pincheck
-
-  # The tests on every supported Go version, without the shared test cases (the
-  # conformance job runs those); the race detector on the newest.
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        go: ['1.24', '1.25', '1.26', '1.27']
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: ${{ matrix.go }}
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            tools/go.mod
       - name: go vet
         run: |
           for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
-            need=$(cd "$m" && go mod edit -json | sed -n 's/^\t"Go": "\(.*\)",$/\1/p')
-            have=$(go env GOVERSION | sed 's/^go//')
-            # A test-only module may need a newer Go than the library's minimum.
-            if ! printf '%s\n%s\n' "$need" "$have" | sort -V -C; then echo "== $m skipped: needs go $need"; continue; fi
-            (cd "$m" && go vet ./...)
+            echo "== $m"; (cd "$m" && go vet ./...)
           done
-      - name: go test
+      - name: go test, with the kit
         run: |
           for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
-            need=$(cd "$m" && go mod edit -json | sed -n 's/^\t"Go": "\(.*\)",$/\1/p')
-            have=$(go env GOVERSION | sed 's/^go//')
-            # A test-only module may need a newer Go than the library's minimum.
-            if ! printf '%s\n%s\n' "$need" "$have" | sort -V -C; then echo "== $m skipped: needs go $need"; continue; fi
-            echo "== $m"; (cd "$m" && go test ./...)
-          done
-      - name: go test -race
-        if: matrix.go == '1.27'
-        # The race detector slows the large-input tests several times over; the
-        # longer timeout only guards against a hang, no test depends on it.
-        run: |
-          for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
-            echo "== $m"; (cd "$m" && go test -race -timeout 30m ./...)
-          done
-
-  # Other operating systems on the newest supported Go; the short tier is enough here.
-  portable:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27'
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            tools/go.mod
-      - name: go test -short
-        run: |
-          for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
-            echo "== $m"; (cd "$m" && go test -short ./...)
-          done
-
-  # The test cases shared with the other oneyaml libraries (the kit) and the
-  # yaml-test-suite data inside it. The kit is checked out at a fixed commit, so
-  # a change in the kit cannot turn this job red by itself; move the commit on
-  # purpose. The runners in this repository skip these cases when the variables
-  # below are not set.
-  conformance:
-    runs-on: ubuntu-latest
-    env:
-      ONEYAML_KIT: ${{ github.workspace }}/oneyaml-kit
-      ONEYAML_YTS_DIR: ${{ github.workspace }}/oneyaml-kit/suites/yaml-test-suite/data-2022-01-17
-      ONEYAML_YTS_CORRECTIONS: ${{ github.workspace }}/oneyaml-kit/suites/yaml-test-suite/corrections.json
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: oneyaml-go
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: recursive-ai-oss/oneyaml-kit
-          ref: 1c79660fdd218b7d7585ad7940d36768fe48d15d # oneyaml-kit main, 2026-10-17
-          path: oneyaml-kit
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27'
-          cache: true
-          cache-dependency-path: |
-            oneyaml-go/go.mod
-            oneyaml-go/bench/go.sum
-      - name: go test with the kit
-        working-directory: oneyaml-go
-        run: |
-          for m in . bench; do
             echo "== $m"; (cd "$m" && go test -count=1 ./...)
           done
