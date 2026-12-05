@@ -4,7 +4,7 @@
 //
 //	pincheck [-root dir]
 //
-// The regions (between kit-report markers in docs/conformance.md, which must
+// The regions (between suite-report markers in docs/conformance.md, which must
 // have one, and in README.md, if it has any) state "kit revision `<short hash>`"; the workflow pins the kit with a full
 // commit hash in a "repository: .../oneyaml-kit" step. The short hash must be a
 // prefix of the pin, otherwise the published figures were measured on a
@@ -20,14 +20,14 @@ import (
 )
 
 var (
-	beginRE    = regexp.MustCompile(`^<!-- kit-report:[a-z-]+ -->$`)
-	endRE      = regexp.MustCompile(`^<!-- end kit-report:[a-z-]+ -->$`)
-	revisionRE = regexp.MustCompile("kit revision `([0-9a-f]{7,40})`")
+	beginRE    = regexp.MustCompile(`^<!-- suite-report:[a-z-]+ -->$`)
+	endRE      = regexp.MustCompile(`^<!-- end suite-report:[a-z-]+ -->$`)
+	revisionRE = regexp.MustCompile("harness revision `([0-9a-f]{7,40})`")
 	pinRE      = regexp.MustCompile(`(?m)^\s*ref:\s*([0-9a-f]{40})\b`)
 	kitRepoRE  = regexp.MustCompile(`repository:\s*\S*oneyaml-kit\s*$`)
 )
 
-// docRevisions returns the kit revisions named inside kit-report regions.
+// docRevisions returns the kit revisions named inside suite-report regions.
 func docRevisions(text string) []string {
 	var revs []string
 	in := false
@@ -86,7 +86,7 @@ func run(root string) []string {
 		}
 		revs := docRevisions(string(b))
 		if len(revs) == 0 && f.required {
-			problems = append(problems, name+": no kit revision found inside a kit-report region")
+			problems = append(problems, name+": no kit revision found inside a suite-report region")
 		}
 		for _, r := range revs {
 			if !strings.HasPrefix(pin, r) {

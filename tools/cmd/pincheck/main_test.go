@@ -28,8 +28,8 @@ func write(t *testing.T, root, name, text string) {
 func tree(t *testing.T, rev string) string {
 	root := t.TempDir()
 	write(t, root, ".github/workflows/ci.yml", workflow)
-	region := "<!-- kit-report:x -->\nMethod: kit revision `" + rev + "`, run.\n<!-- end kit-report:x -->\n"
-	write(t, root, "README.md", "outside kit revision `deadbeef0` is ignored\n"+region)
+	region := "<!-- suite-report:x -->\nMethod: harness revision `" + rev + "`, run.\n<!-- end suite-report:x -->\n"
+	write(t, root, "README.md", "outside harness revision `deadbeef0` is ignored\n"+region)
 	write(t, root, "docs/conformance.md", region)
 	return root
 }

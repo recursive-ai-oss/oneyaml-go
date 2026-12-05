@@ -214,8 +214,8 @@ func TestDocsLinksResolve(t *testing.T) {
 
 var (
 	generatedBeginRE = regexp.MustCompile(`^<!-- generated:([a-z-]+) -->$`)
-	reportBeginRE    = regexp.MustCompile(`^<!-- kit-report:([a-z-]+) -->$`)
-	reportEndRE      = regexp.MustCompile(`^<!-- end kit-report:([a-z-]+) -->$`)
+	reportBeginRE    = regexp.MustCompile(`^<!-- suite-report:([a-z-]+) -->$`)
+	reportEndRE      = regexp.MustCompile(`^<!-- end suite-report:([a-z-]+) -->$`)
 )
 
 // The Markdown files hold two kinds of generated region, and this test checks
@@ -226,7 +226,7 @@ var (
 // names a kind the renderer knows and is closed before the next begins, and no
 // end marker stands alone. Every chart a region shows exists.
 //
-// Conformance report regions, <!-- kit-report:NAME --> ... <!-- end kit-report:NAME -->,
+// Conformance report regions, <!-- suite-report:NAME --> ... <!-- end suite-report:NAME -->,
 // are the kit's own report pasted in at release. The renderer never sees them.
 // Each is closed by an end marker of its own name.
 //
