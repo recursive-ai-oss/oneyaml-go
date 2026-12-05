@@ -1,7 +1,7 @@
 name: ci
 
 # One Linux job: the public-text and secret checks (they need the repository history and a secret), the API check against the newest
-# release tag, the kit pin and the shared conformance cases, and the tests on the current Go release. The rest (lint with staticcheck
+# release tag and the tests on the current Go release. The rest (lint with staticcheck
 # and govulncheck, Go 1.24 to 1.27 and the race detector, macOS and Windows) runs on self-hosted test machines and reports as commit
 # statuses (`matrix/*`).
 on:
@@ -24,23 +24,11 @@ jobs:
   quick:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      ONEYAML_KIT: ${{ github.workspace }}/oneyaml-kit
-      ONEYAML_YTS_DIR: ${{ github.workspace }}/oneyaml-kit/suites/yaml-test-suite/data-2022-01-17
-      ONEYAML_YTS_CORRECTIONS: ${{ github.workspace }}/oneyaml-kit/suites/yaml-test-suite/corrections.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           fetch-tags: true
-          persist-credentials: false
-      # The test cases shared with the other oneyaml libraries (the kit) and the yaml-test-suite data inside it. The kit is checked out at a
-      # fixed commit, so a change in the kit cannot turn this job red by itself; move the commit on purpose.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: recursive-ai-oss/oneyaml-kit
-          ref: 1c79660fdd218b7d7585ad7940d36768fe48d15d # oneyaml-kit main, 2026-10-17
-          path: oneyaml-kit
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -103,15 +91,12 @@ jobs:
         run: go run ./cmd/secretscan -range "$RANGE"
       - name: API compatibility
         run: tools/apicheck
-      - name: Kit revision in the documentation matches the pin
-        working-directory: tools
-        run: go run ./cmd/pincheck
       - name: go vet
         run: |
           for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
             echo "== $m"; (cd "$m" && go vet ./...)
           done
-      - name: go test, with the kit
+      - name: go test
         run: |
           for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
             echo "== $m"; (cd "$m" && go test -count=1 ./...)

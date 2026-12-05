@@ -1,6 +1,6 @@
 # Performance
 
-Time and memory of oneyaml-go against the other Go YAML libraries, on the same tasks and inputs, measured with the benchmark of [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit). Every table on this page is generated from the kit's result file.
+Time and memory of oneyaml-go against the other Go YAML libraries, on the same tasks and inputs, measured with our benchmark suite. Every table on this page is generated from the suite's result file.
 
 ## Results at a glance
 
@@ -411,7 +411,7 @@ The numbered list under the tables gives the first difference for each such cell
 - **Library:** oneyaml-go 1.0.0: the code released as `v1.0.0`, at commit `eea67bb`. The tag sits on a later commit that changes no library code.
 - **Competitors:** `go.yaml.in/yaml/v3`, the maintained fork of yaml.v3 (`yaml-v3`), `go.yaml.in/yaml/v4` (`yaml-v4`), `gopkg.in/yaml.v2` (`yaml-v2`), `sigs.k8s.io/yaml` (`sigs-yaml`) and `github.com/goccy/go-yaml` (`goccy-go-yaml`). For patches: `github.com/palantir/pkg/yamlpatch` with its yaml.v3 back end (`palantir-yamlpatch`) and its goccy/go-yaml back end (`palantir-yamlpatch-goccy`), and `github.com/evanphx/json-patch/v5` on top of sigs.k8s.io/yaml (`json-patch`). The method line under each table gives the versions.
 - **Machine and date:** a full run on 2026-10-16 on a shared workstation, not a reserved machine. The method line records the CPU, the operating system, the Go version and the host's load during the run.
-- **Kit:** revision [`0abba1d`](https://github.com/recursive-ai-oss/oneyaml-kit/tree/0abba1d8b4f2088881710b5835c24bf9eca149b9). Its [benchmark notes](https://github.com/recursive-ai-oss/oneyaml-kit/blob/0abba1d8b4f2088881710b5835c24bf9eca149b9/docs/benchmarks.md) at the run's revision describe the method in full.
+- **Benchmark suite:** revision `0abba1d`. The suite is not published.
 
 ### Tasks
 
@@ -429,23 +429,16 @@ The competitors do the same work through their own APIs: yaml.v3's and yaml/v4's
 
 ### Workloads
 
-Real files, vendored byte for byte with their source and licence: a GitHub Actions workflow, a Compose file, Helm chart values, two OpenAPI descriptions, a multi-document Kubernetes manifest and a Prometheus configuration. Generated inputs add typed records, Compose files with merge keys, Kubernetes streams, OpenAPI and Helm-style documents and a wide mapping at several sizes, plus stress shapes: deep nesting, long scalars, flow-heavy data, anchors, Unicode and every scalar style. The kit's notes list them under [Workloads](https://github.com/recursive-ai-oss/oneyaml-kit/blob/0abba1d8b4f2088881710b5835c24bf9eca149b9/docs/benchmarks.md#workloads) at the run's revision.
+Real files, vendored byte for byte with their source and licence: a GitHub Actions workflow, a Compose file, Helm chart values, two OpenAPI descriptions, a multi-document Kubernetes manifest and a Prometheus configuration. Generated inputs add typed records, Compose files with merge keys, Kubernetes streams, OpenAPI and Helm-style documents and a wide mapping at several sizes, plus stress shapes: deep nesting, long scalars, flow-heavy data, anchors, Unicode and every scalar style. The suite's notes list them as its workloads.
 
 ### The correctness check before timing
 
-Each answer is checked before it is timed, and only a correct answer gets a number. A wrong answer is marked "differs" and a refused input "rejects". The expected values come from none of the libraries measured: a generated input and its value come from one generator, a real file's value is accepted only when two independent YAML 1.2 parsers agree on it, and the expected bytes after an edit are exact text substitutions. See the [correctness guard](https://github.com/recursive-ai-oss/oneyaml-kit/blob/0abba1d8b4f2088881710b5835c24bf9eca149b9/docs/benchmarks.md#correctness-guard) at the run's revision.
+Each answer is checked before it is timed, and only a correct answer gets a number. A wrong answer is marked "differs" and a refused input "rejects". The expected values come from none of the libraries measured: a generated input and its value come from one generator, a real file's value is accepted only when two independent YAML 1.2 parsers agree on it, and the expected bytes after an edit are exact text substitutions. This is the suite's correctness guard.
 
 ### Time and memory
 
-Time is the ns/op of Go's `testing.Benchmark`, a mean over the iterations, with each cell run for the standard benchtime of one second. Memory is the bytes and allocations per operation that `testing.B` reports with `ReportAllocs`: what the timed work allocated, not the peak heap. A gap under 5% for time or 2% for memory is a tie (the kit's [verdicts](https://github.com/recursive-ai-oss/oneyaml-kit/blob/0abba1d8b4f2088881710b5835c24bf9eca149b9/docs/benchmarks.md#verdicts) at the run's revision).
+Time is the ns/op of Go's `testing.Benchmark`, a mean over the iterations, with each cell run for the standard benchtime of one second. Memory is the bytes and allocations per operation that `testing.B` reports with `ReportAllocs`: what the timed work allocated, not the peak heap. A gap under 5% for time or 2% for memory is a tie (the suite's verdicts).
 
 ### Reproducing the run
 
-From a checkout of [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit) at the revision above, with `KIT_ONEYAML_GO_SRC` set to a checkout of this repository at `v1.0.0`:
-
-```sh
-bin/bench run --mode full --lang go
-bin/bench readme --results out --library oneyaml-go --readme <oneyaml-go>/README.md --docs <oneyaml-go>/docs --charts docs/img
-```
-
-The first command writes the result file, a report of every cell and charts under `out/bench`. The second writes the generated blocks of this page and the README, and the charts. A quick run, or one started with `--smoke`, is a smoke result: `bin/bench readme` refuses it unless you pass `--allow-smoke`, which labels every block.
+The figures come from our benchmark suite, which is not published. It runs each library on the same tasks and inputs with Go's `testing.Benchmark` at the settings in the method line, checks every answer before timing it, and writes a result file from which the generated blocks on this page and in the README, and the charts, are produced.

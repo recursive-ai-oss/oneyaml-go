@@ -107,9 +107,7 @@ For input you don't control, pass [`Untrusted()`](docs/limits.md#untrusted-input
 - **Releases:** [changelog](CHANGELOG.md), [stability and Go versions](docs/stability.md).
 - **Contributing and security:** [CONTRIBUTING.md](CONTRIBUTING.md),
   [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-- **The oneyaml family:** [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit),
-  the shared conformance and benchmark kit, and
-  [oneyaml for Rust](https://github.com/recursive-ai-oss/oneyaml-rust).
+- **The oneyaml family:** [oneyaml for Rust](https://github.com/recursive-ai-oss/oneyaml-rust).
 
 ## License
 

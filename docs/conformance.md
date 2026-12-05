@@ -2,7 +2,7 @@
 
 How oneyaml-go scores against the [yaml-test-suite](https://github.com/yaml/yaml-test-suite) and the oneyaml family's own cases, and every case it does not pass.
 
-The cases run through [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit), which drives the library through `Parse`, `Unmarshal`, `Marshal`, `ApplyPatch` and `ApplyMergePatch`. CI runs them on every push to `main` and every pull request. To run them yourself, use `bin/kit fast --adapter oneyaml-go` in a kit checkout, with `KIT_ONEYAML_GO_SRC` set to a checkout of this repository.
+The cases come from our conformance suite, which drives the library through `Parse`, `Unmarshal`, `Marshal`, `ApplyPatch` and `ApplyMergePatch`. The suite is not published; the maintainers run it for each release and paste its report below.
 
 ## Results
 
@@ -32,7 +32,7 @@ Language: go. Run date: 2026-10-17. 1290 cases in 20.443 s (full mode).
 | kit cases · schema · values | 55 | 49/55 | 49/55 | – | 0 | 0 | 0 |
 | **yaml-test-suite · events · all 402** | 402 | 402/402 | 308/402 | 308/402 | 0 | 94 | 0 |
 
-Cases whose expected bytes rest on a kit convention (the specification does not decide them; see [the kit's edit conventions](https://github.com/recursive-ai-oss/oneyaml-kit/blob/main/docs/edit-semantics.md)). They are counted in the table above too.
+Cases whose expected bytes rest on a convention of our conformance suite (the specification does not decide them; see the edit conventions of our conformance suite). They are counted in the table above too.
 
 | Group | Cases | Loose pass | Loose fail | Strict pass | Strict fail | Unsupported |
 |---|---:|---:|---:|---:|---:|---:|
@@ -71,8 +71,8 @@ Known deviations listed: 14. Unlisted failures: 0. Stale entries: 0.
 <!-- end kit-report:conformance -->
 
 - **Loose** counts the outcome: the expected events, value or bytes for valid input, an error for invalid input.
-- **Strict** also checks the error category and position and the events before an error. `Parse` returns no partial document, so strict cannot pass the invalid-input row of the suite; the kit's diagnostics cases check category and position instead.
-- **Strict, corrected** uses the kit's corrected expectation where the upstream one is wrong.
+- **Strict** also checks the error category and position and the events before an error. `Parse` returns no partial document, so strict cannot pass the invalid-input row of the suite; the suite's diagnostics cases check category and position instead.
+- **Strict, corrected** uses the suite's corrected expectation where the upstream one is wrong.
 
 ## Known deviations
 
@@ -80,7 +80,7 @@ Each is a difference in the Go value that `Unmarshal` into `any` produces. The `
 
 | Case | What happens | Where to get the full information |
 |---|---|---|
-| `yts:UGM3@value` | The suite records `450` for `450.00`; the Core schema reads the float `450.0`, as the kit's corrected expectation does. | none needed |
+| `yts:UGM3@value` | The suite records `450` for `450.00`; the Core schema reads the float `450.0`, as the suite's corrected expectation does. | none needed |
 | `own:schema/unresolved-tag-is-kept` | A local tag the schema does not know, such as `!color red`, is dropped; the value is the string `red`. | `Node.ExplicitTag`, `Node.TagAsWritten` |
 | `own:schema/local-tag-on-a-collection-is-kept` | A local tag on a mapping or sequence is dropped. | `Node.ExplicitTag` |
 | `own:schema/global-tag-uri-is-kept` | A global tag such as `tag:example.com,2000:shape` is dropped. | `Node.ExplicitTag` |
@@ -88,4 +88,4 @@ Each is a difference in the Go value that `Unmarshal` into `any` produces. The `
 | `own:schema/mapping-as-a-mapping-key` | A mapping used as a key is refused, because a Go map cannot hold it. | `Parse`, `Node.Entry` |
 | `own:schema/sequence-as-a-mapping-key` | The same for a sequence used as a key. | `Parse`, `Node.Entry` |
 
-The kit fails the run if a case not on this list fails, or if a listed case starts to pass.
+The suite fails the run if a case not on this list fails, or if a listed case starts to pass.

@@ -154,7 +154,7 @@ The first release. It has no benchmark results; those come in a later update.
 - Typed errors: `SyntaxError`, `TypeError`, `LimitError`, `EditError` and the sentinel kinds. Methods on a nil `*Document` return `ErrNilDocument` or zero values instead of panicking. Messages carry the `oneyaml:` prefix once; match errors with `errors.Is` and `errors.As`, not by their text.
 - `compat/yamlv3`, a compatibility adapter for `gopkg.in/yaml.v3` with the same names and signatures and listed differences. See [Migrating from yaml.v3](docs/migrate-yaml-v3.md).
 - `compat/k8syaml`, a compatibility adapter for `sigs.k8s.io/yaml` with the same names and signatures and listed differences. See [Migrating from sigs.k8s.io/yaml](docs/migrate-sigs-k8s-yaml.md).
-- Conformance: the tests that run the [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit) cases run in CI against a pinned kit revision. See [Conformance](docs/conformance.md).
+- Conformance: the tests that run the oneyaml conformance cases ran in CI against a pinned revision of the conformance suite. See [Conformance](docs/conformance.md).
 - Documentation: [Editing](docs/editing.md), [Patches](docs/patches.md), [Limits](docs/limits.md), [Conformance](docs/conformance.md), [Comparison](docs/comparison.md) and the two migration guides.
 
 [Unreleased]: https://github.com/recursive-ai-oss/oneyaml-go/compare/v1.0.0...HEAD
