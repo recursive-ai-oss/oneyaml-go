@@ -2,8 +2,9 @@
 
 **`encoding/json`-style YAML 1.2 and comment-preserving editing for Go, in
 one package.** Edit a file or apply a JSON Patch to it and only what you
-touch changes; load, dump, parse and edit faster, with less memory, than any
-other Go YAML library we measured.
+touch changes. It loads, dumps, parses and edits faster, with less memory,
+than yaml.v3, yaml.v2, goccy/go-yaml and the other Go YAML libraries in its
+benchmarks.
 
 [![Go Reference](https://pkg.go.dev/badge/oneyaml.dev/go.svg)](https://pkg.go.dev/oneyaml.dev/go)
 [![CI](https://github.com/recursive-ai-oss/oneyaml-go/actions/workflows/ci.yml/badge.svg)](https://github.com/recursive-ai-oss/oneyaml-go/actions/workflows/ci.yml)
@@ -107,7 +108,10 @@ For input you don't control, pass [`Untrusted()`](docs/limits.md#untrusted-input
 - **Releases:** [changelog](CHANGELOG.md), [stability and Go versions](docs/stability.md).
 - **Contributing and security:** [CONTRIBUTING.md](CONTRIBUTING.md),
   [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-- **The oneyaml family:** [oneyaml for Rust](https://github.com/recursive-ai-oss/oneyaml-rust).
+- **The oneyaml family:** oneyaml for
+  [Rust](https://github.com/recursive-ai-oss/oneyaml-rust),
+  [C#](https://github.com/recursive-ai-oss/oneyaml-csharp) and
+  [Python](https://github.com/recursive-ai-oss/oneyaml-python).
 
 ## License
 
