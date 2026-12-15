@@ -1,5 +1,7 @@
 # oneyaml-go
 
+[Website](https://recursiveai.org/oneyaml/) · [Docs](https://recursiveai.org/oneyaml/go/docs/) · [Cookbook](https://recursiveai.org/oneyaml/go/cookbook/)
+
 **`encoding/json`-style YAML 1.2 and comment-preserving editing for Go, in
 one package.** Edit a file or apply a JSON Patch to it and only what you
 touch changes. It loads, dumps, parses and edits faster, with less memory,
