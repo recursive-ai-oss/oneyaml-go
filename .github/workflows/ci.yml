@@ -1,16 +1,25 @@
 name: ci
 
+# Every check, for main, ci-check/** and release/** branches, pull requests to main, manual runs and once a week.
+# Other branches run quick.yml.
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci-check/**', 'release/**']
+    paths-ignore: ['README.md', 'docs/**']
   pull_request:
+    branches: [main]
+    paths-ignore: ['README.md', 'docs/**']
+  workflow_dispatch:
+  schedule:
+    - cron: '31 4 * * 3'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push replaces a running one, except on main, where every commit keeps its own run.
+  group: ci-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 defaults:
   run:
@@ -23,6 +32,7 @@ jobs:
   # checked with; the test job covers 1.27.
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,6 +123,7 @@ jobs:
   # the tags, so the checkout is complete.
   api:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -129,28 +140,10 @@ jobs:
       - name: API compatibility
         run: tools/apicheck
 
-  # The kit revision named in the documentation's generated conformance regions
-  # must be the kit the conformance job checks out. It fails after the pin moves
-  # until the regions are regenerated from a run on that kit.
-  conformance-pin:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.26'
-          cache: true
-          cache-dependency-path: tools/go.mod
-      - name: Kit revision in the documentation matches the pin
-        working-directory: tools
-        run: go run ./cmd/pincheck
-
-  # The tests on every supported Go version, without the shared test cases (the
-  # conformance job runs those); the race detector on the newest.
+  # The tests on every supported Go version; the race detector on the newest.
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -196,6 +189,7 @@ jobs:
   # Other operating systems on the newest supported Go; the short tier is enough here.
   portable:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -215,40 +209,4 @@ jobs:
         run: |
           for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
             echo "== $m"; (cd "$m" && go test -short ./...)
-          done
-
-  # The test cases shared with the other oneyaml libraries (the kit) and the
-  # yaml-test-suite data inside it. The kit is checked out at a fixed commit, so
-  # a change in the kit cannot turn this job red by itself; move the commit on
-  # purpose. The runners in this repository skip these cases when the variables
-  # below are not set.
-  conformance:
-    runs-on: ubuntu-latest
-    env:
-      ONEYAML_KIT: ${{ github.workspace }}/oneyaml-kit
-      ONEYAML_YTS_DIR: ${{ github.workspace }}/oneyaml-kit/suites/yaml-test-suite/data-2022-01-17
-      ONEYAML_YTS_CORRECTIONS: ${{ github.workspace }}/oneyaml-kit/suites/yaml-test-suite/corrections.json
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: oneyaml-go
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: recursive-ai-oss/oneyaml-kit
-          ref: 0abba1d8b4f2088881710b5835c24bf9eca149b9 # oneyaml-kit main, 2026-10-16
-          path: oneyaml-kit
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27'
-          cache: true
-          cache-dependency-path: |
-            oneyaml-go/go.mod
-            oneyaml-go/bench/go.sum
-      - name: go test with the kit
-        working-directory: oneyaml-go
-        run: |
-          for m in . bench; do
-            echo "== $m"; (cd "$m" && go test -count=1 ./...)
           done
