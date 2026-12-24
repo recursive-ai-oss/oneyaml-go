@@ -1,0 +1,102 @@
+name: quick
+
+# The fast check for pushes to branches that ci.yml does not cover.
+on:
+  push:
+    branches-ignore: [main, 'ci-check/**', 'release/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27'
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            tools/go.mod
+            bench/go.sum
+      - name: Pushed range
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          # A pull request checks base..head, a push before..after. Everything else
+          # (a new branch, a before commit that is gone, a weekly run) checks what
+          # main does not have yet, or the newest commit when there is nothing.
+          base=$(git merge-base origin/main HEAD)
+          if [ "$base" = "$(git rev-parse HEAD)" ]; then base=$(git rev-parse HEAD~1); fi
+          range="$base..HEAD"
+          if [ "$EVENT" = pull_request ]; then
+            range="$BASE_SHA..$HEAD_SHA"
+          elif [ -n "$BEFORE" ] && [ -n "${BEFORE//0/}" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$PUSH_SHA"
+          fi
+          echo "range=$range" >> "$GITHUB_OUTPUT"
+          echo "checking $range"
+      - name: Public-text patterns
+        env:
+          PATTERNS: ${{ secrets.PUBLICTEXT_PATTERNS }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+        run: |
+          # The patterns are not in the repository. Without the secret the next
+          # steps fail on purpose rather than pass unchecked, with one exception: a
+          # pull request from a fork gets no secrets, so there the private patterns
+          # are skipped with a notice and only the generic checks run.
+          if [ -n "$PATTERNS" ]; then
+            f="$RUNNER_TEMP/publictext-patterns.txt"
+            printf '%s\n' "$PATTERNS" > "$f"
+            echo "PUBLICTEXT_PATTERNS=$f" >> "$GITHUB_ENV"
+          elif [ "$FORK_PR" = true ]; then
+            echo "PUBLICTEXT_ALLOW_MISSING=true" >> "$GITHUB_ENV"
+            echo "::notice::Pull request from a fork: the private public-text patterns are not available, so only the generic checks ran. A maintainer runs the full check."
+          else
+            echo "::error::The PUBLICTEXT_PATTERNS secret is not available"
+          fi
+      - name: Public text, whole tree
+        working-directory: tools
+        run: go run ./cmd/publictext -tree
+      - name: Public text, commit messages
+        working-directory: tools
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+        run: go run ./cmd/publictext -commits "$RANGE"
+      - name: Secret scan
+        working-directory: tools
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+        run: go run ./cmd/secretscan -range "$RANGE"
+      - name: API compatibility
+        run: tools/apicheck
+      - name: go vet
+        run: |
+          for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
+            echo "== $m"; (cd "$m" && go vet ./...)
+          done
+      - name: go test
+        run: |
+          for m in $(git ls-files '*go.mod' | xargs -n1 dirname); do
+            echo "== $m"; (cd "$m" && go test -count=1 ./...)
+          done
