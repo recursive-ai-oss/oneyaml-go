@@ -26,6 +26,8 @@ func (b *Binder) jsonHook(v reflect.Value, ev *parse.Event, dp *dplan) (bool, er
 		return false, nil
 	}
 	start := ev.Start
+	// Whether an alias brings this value, or a part of it, in again.
+	aliased, spent := len(b.replays) > 0, b.spender().Bytes
 	t := v.Type()
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
@@ -47,6 +49,13 @@ func (b *Binder) jsonHook(v reflect.Value, ev *parse.Event, dp *dplan) (bool, er
 		b.jsonNums = false
 		if err != nil {
 			return true, err
+		}
+		// What the events counted is the values; JSON may escape them to
+		// several times that, which counts too when an alias brought them.
+		if aliased || b.spender().Bytes != spent {
+			if err := b.chargeBytes(escapes(x), start); err != nil {
+				return true, err
+			}
 		}
 		buf, err = appendJSON(b.jsonBuf[:0], x)
 		b.jsonBuf = buf[:0]
@@ -259,6 +268,47 @@ func appendJSONFloat(dst []byte, f float64) []byte {
 }
 
 const hexDigits = "0123456789abcdef"
+
+// escapes is what appendJSON adds to the strings of x by escaping them.
+func escapes(x any) int {
+	n := 0
+	add := func(s string) {
+		for i := 0; i < len(s); {
+			c := s[i]
+			if c < utf8.RuneSelf {
+				switch {
+				case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t':
+					n++
+				case c < 0x20 || c == 0x7f:
+					n += 5
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				n += len(`\ufffd`) - 1
+			}
+			i += size
+		}
+	}
+	for stack := []any{x}; len(stack) > 0; {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		switch v := cur.(type) {
+		case string:
+			add(v)
+		case []any:
+			stack = append(stack, v...)
+		case map[string]any:
+			for k, e := range v {
+				add(k)
+				stack = append(stack, e)
+			}
+		}
+	}
+	return n
+}
 
 // appendJSONString appends s as a JSON string. Bytes that are not valid UTF-8
 // become U+FFFD, as encoding/json writes them.

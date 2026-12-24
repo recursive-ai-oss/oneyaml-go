@@ -12,6 +12,7 @@ package bind
 import (
 	"errors"
 	"io"
+	"math"
 	"reflect"
 	"strconv"
 	"sync/atomic"
@@ -31,6 +32,28 @@ type Input interface {
 	Source() []byte
 	AppendScalar(dst []byte, ev *parse.Event) ([]byte, error)
 	AppendTag(dst []byte, ev *parse.Event) ([]byte, error)
+	// TagLen is the length AppendTag would give a tag written with a declared
+	// %TAG handle, and 0 for every other tag (see parse.Parser.TagLen). node is
+	// the number the input gave an event that is being replayed, and 0 for an
+	// event read for the first time. Percent escapes count as written, so the
+	// count may be above the length of the text built.
+	TagLen(start, end, node int) int
+	// Cost is the most text any call can hand out for the node that ev starts
+	// (see parse.NodeCost). The source states it, because only the source knows
+	// what it makes of its text: the binder never works it out from offsets.
+	Cost(ev *parse.Event) int
+}
+
+// skipper is an Input that can leave out what is below the node it has just
+// started: the next event is the end of that node.
+type skipper interface{ SkipNode() }
+
+// anchorSource is an Input that can leave nodes out and still give the events
+// of an anchored node when an alias asks for it: the node and whatever it needs
+// that have does not report, each complete, in the order to define them. Its
+// Source grows as events are made.
+type anchorSource interface {
+	Anchored(name []byte, have func(name []byte) bool) ([][]parse.Event, error)
 }
 
 // Config holds the options a Binder reads.
@@ -416,7 +439,11 @@ type anchorDef struct {
 	seq int
 }
 
-type replay struct{ pos, end int }
+type replay struct {
+	from     *Outer // whose log, or nil for the binder's own
+	pos, end int
+	counted  bool // the target was counted when it was defined
+}
 
 // Binder decodes documents. It is reused between documents and calls; it is not
 // safe for concurrent use.
@@ -428,13 +455,26 @@ type Binder struct {
 	buf []byte // scalar scratch
 
 	// Anchor recording; see track.
-	log     []parse.Event
-	anchors map[string]anchorDef
-	open    []openAnchor
-	seq     int // anchors written in this document
-	depth   int
-	replays []replay
-	own     int // nodes read from the input in this document
+	lazy anchorSource // in, when it is one
+	// logShared says that hooks hold parts of the log, inner caches the aliases in
+	// a range of it, and paid marks the ranges counted as they were defined.
+	logShared bool
+	inner     map[logRange][]logRange
+	paid      map[int]bool
+	// outer is what aliases may refer to beyond this document, ext the targets
+	// found there, and extAt their places in it.
+	outer *Outer
+	ext   []extern
+	extAt map[extern]int
+	// aliasState says that inner, paid, outer, ext or extAt holds something.
+	aliasState bool
+	log        []parse.Event
+	anchors    map[string]anchorDef
+	open       []openAnchor
+	seq        int // anchors written in this document
+	depth      int
+	replays    []replay
+	own        int // nodes read from the input in this document
 	// spend counts the nodes and scalar bytes produced by alias expansion. sp is
 	// the cfg.Spend of a nested binder, else &spend.
 	spend AliasSpend
@@ -488,8 +528,12 @@ func New(cfg Config) *Binder { return &Binder{cfg: cfg} }
 // Reset points b at a new input and clears all per-stream state, keeping
 // buffers.
 func (b *Binder) Reset(in Input, cfg Config) {
+	b.lazy, _ = in.(anchorSource)
 	b.in, b.src, b.cfg = in, in.Source(), cfg
 	b.started, b.inDoc = false, false
+	if b.aliasState {
+		b.resetAliasState()
+	}
 	b.resetDoc()
 }
 
@@ -607,6 +651,9 @@ func (b *Binder) NextDocument() (bool, error) {
 	case parse.StreamEnd:
 		return false, nil
 	case parse.DocumentStart:
+		if b.aliasState {
+			b.resetAliasState()
+		}
 		b.resetDoc()
 		b.inDoc = true
 		b.docStart = ev
@@ -680,44 +727,80 @@ func (b *Binder) endDocument() error {
 	return nil
 }
 
+// checkScalar holds a scalar to the bound on its size.
+func (b *Binder) checkScalar(ev *parse.Event) error {
+	if max := b.cfg.MaxScalarBytes; max > 0 && ev.Kind == parse.Scalar && ev.End-ev.Start > max {
+		return b.limit("MaxScalarBytes", "scalar size", max, ev.Start)
+	}
+	return nil
+}
+
 // next returns the next event: from the innermost alias replay if one is
 // running, else from the input.
 func (b *Binder) next() (parse.Event, error) {
+	// Replaying is kept out of this function: it is on the path of every event,
+	// and most documents have no alias.
 	for len(b.replays) > 0 {
-		r := &b.replays[len(b.replays)-1]
-		if r.pos >= r.end {
-			b.replays = b.replays[:len(b.replays)-1]
-			continue
+		if r := &b.replays[len(b.replays)-1]; r.pos < r.end {
+			return b.nextReplayed(r)
 		}
-		ev := b.log[r.pos]
-		r.pos++
-		switch ev.Kind {
-		case parse.Scalar:
-			if err := b.charge(ev.End-ev.Start, ev.Start); err != nil {
-				return ev, err
-			}
-		case parse.SequenceStart, parse.MappingStart:
-			if err := b.charge(0, ev.Start); err != nil {
-				return ev, err
-			}
-		}
-		return ev, nil
+		b.replays = b.replays[:len(b.replays)-1]
 	}
 	ev, err := b.in.Next()
 	if err != nil {
 		return ev, err
 	}
+	if b.lazy != nil {
+		b.src = b.in.Source()
+	}
 	if err := b.track(&ev); err != nil {
 		return ev, err
 	}
+	// A binder nested in a hook reads again what the read around it has counted,
+	// so only what it replays for an alias adds to the count.
+	if ev.TagEnd > ev.TagStart && b.cfg.Spend == nil {
+		if err := b.chargeTag(ev.TagStart, ev.TagEnd); err != nil {
+			return ev, err
+		}
+	}
 	return ev, nil
 }
+
+// nextReplayed returns the next event of the replay r, which has one.
+func (b *Binder) nextReplayed(r *replay) (parse.Event, error) {
+	r.pos++
+	if r.from != nil {
+		return b.borrowed(r.from, r.pos-1)
+	}
+	return b.replayed(r.pos-1, r.counted)
+}
+
+// chargeTag counts a tag under a declared handle against the alias byte bound,
+// with what aliases use, before the tag is built.
+func (b *Binder) chargeTag(start, end int) error {
+	n := b.in.TagLen(start, end, 0)
+	if n == 0 {
+		return nil
+	}
+	sp := b.spender()
+	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
+	if max := b.maxAliasBytes(); max > 0 && sp.Bytes > max {
+		err := b.limit("MaxAliasBytes", "written-out tag bytes", max, start)
+		err.(*Error).Category = TagText
+		return err
+	}
+	return nil
+}
+
+// TagText is the Category of the limit error for a tag that went over the alias
+// byte bound; its Offset is that of the tag.
+const TagText = "tag-text"
 
 // charge counts one node and n scalar bytes against the alias budget.
 func (b *Binder) charge(n, off int) error {
 	sp := b.spender()
 	sp.Nodes++
-	sp.Bytes += n
+	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
 	own := b.own
 	if b.cfg.Spend != nil {
 		own = sp.Own
@@ -730,15 +813,30 @@ func (b *Binder) charge(n, off int) error {
 			return b.limit("MaxAliasNodes", "alias expansion nodes", max, off)
 		}
 	}
-	if max := b.cfg.MaxAliasBytes; max > 0 {
-		if r := b.cfg.AliasRatio; r > 0 && !b.cfg.ExactBytes && r*b.cfg.InputBytes > max {
-			max = r * b.cfg.InputBytes
-		}
-		if sp.Bytes > max {
-			return b.limit("MaxAliasBytes", "alias expansion bytes", max, off)
-		}
+	return b.overBytes(off)
+}
+
+// chargeBytes counts n bytes, and no node, against the alias budget.
+func (b *Binder) chargeBytes(n, off int) error {
+	sp := b.spender()
+	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
+	return b.overBytes(off)
+}
+
+func (b *Binder) overBytes(off int) error {
+	if max := b.maxAliasBytes(); max > 0 && b.spender().Bytes > max {
+		return b.limit("MaxAliasBytes", "alias expansion bytes", max, off)
 	}
 	return nil
+}
+
+// maxAliasBytes is the alias byte bound for this input; zero means none.
+func (b *Binder) maxAliasBytes() int {
+	max := b.cfg.MaxAliasBytes
+	if r := b.cfg.AliasRatio; max > 0 && r > 0 && !b.cfg.ExactBytes && r*b.cfg.InputBytes > max {
+		max = r * b.cfg.InputBytes
+	}
+	return max
 }
 
 // track watches a live event: it counts nodes, applies the scalar-size limit and
@@ -753,33 +851,35 @@ func (b *Binder) track(ev *parse.Event) error {
 	switch ev.Kind {
 	case parse.Scalar:
 		b.own++
+		// checkScalar, written out: as a call it does not inline, and this runs for
+		// every scalar.
 		if max := b.cfg.MaxScalarBytes; max > 0 && ev.End-ev.Start > max {
 			return b.limit("MaxScalarBytes", "scalar size", max, ev.Start)
 		}
 		if ev.AnchorEnd > ev.AnchorStart {
-			start := len(b.log)
-			b.log = append(b.log, *ev)
+			start := b.recorded()
+			b.record(ev)
 			b.seq++
 			b.setAnchor(string(b.src[ev.AnchorStart:ev.AnchorEnd]), start, start+1, b.seq)
 		} else if len(b.open) > 0 {
-			b.log = append(b.log, *ev)
+			b.record(ev)
 		}
 	case parse.SequenceStart, parse.MappingStart:
 		b.own++
 		if ev.AnchorEnd > ev.AnchorStart {
-			b.open = append(b.open, openAnchor{string(b.src[ev.AnchorStart:ev.AnchorEnd]), len(b.log), b.depth, b.seq + 1})
+			b.open = append(b.open, openAnchor{string(b.src[ev.AnchorStart:ev.AnchorEnd]), b.recorded(), b.depth, b.seq + 1})
 			b.seq++
 		}
 		if len(b.open) > 0 {
-			b.log = append(b.log, *ev)
+			b.record(ev)
 		}
 		b.depth++
 	case parse.SequenceEnd, parse.MappingEnd:
 		b.depth--
 		if n := len(b.open); n > 0 {
-			b.log = append(b.log, *ev)
+			b.record(ev)
 			if top := b.open[n-1]; top.depth == b.depth {
-				b.setAnchor(top.name, top.start, len(b.log), top.seq)
+				b.setAnchor(top.name, top.start, b.recorded(), top.seq)
 				b.open = b.open[:n-1]
 			}
 		}
@@ -787,6 +887,18 @@ func (b *Binder) track(ev *parse.Event) error {
 		b.own++
 		name := b.src[ev.Start+1 : ev.End]
 		r, ok := b.anchors[string(name)]
+		if !ok && b.outer != nil {
+			if t, found := b.outer.lookup(name, b.src, ev.Start); found {
+				r, ok = anchorDef{logRange: b.refer(t)}, true
+			}
+		}
+		if !ok && b.lazy != nil {
+			if err := b.fetch(name); err != nil {
+				return err
+			}
+			name = b.src[ev.Start+1 : ev.End]
+			r, ok = b.anchors[string(name)]
+		}
 		// The alias names the latest definition written before it. That is a node
 		// that contains the alias when an open anchor of the name is newer than
 		// every finished one.
@@ -803,10 +915,43 @@ func (b *Binder) track(ev *parse.Event) error {
 		}
 		ev.AnchorStart, ev.AnchorEnd = r.start, r.end
 		if len(b.open) > 0 {
-			b.log = append(b.log, *ev)
+			b.record(ev)
 		}
 	}
 	return nil
+}
+
+// fetch defines the node that the alias of this name refers to, which a lazy
+// input left out when it was passed by.
+func (b *Binder) fetch(name []byte) error {
+	evs, err := b.lazy.Anchored(name, func(n []byte) bool {
+		_, ok := b.anchors[string(n)]
+		return ok
+	})
+	if err != nil {
+		return err
+	}
+	b.src = b.in.Source()
+	// What is still being recorded would take the fetched events for its own, so
+	// it is given up: the input gives it again if an alias asks for it.
+	b.open = b.open[:0]
+	for _, e := range evs {
+		if err := b.Predefine(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// skipGiven passes by the node that starts with ev, which a hook has been given
+// as it is. A lazy input does not make its events at all.
+func (b *Binder) skipGiven(ev *parse.Event) error {
+	if s, ok := b.in.(skipper); ok && len(b.replays) == 0 && (ev.Kind == parse.SequenceStart || ev.Kind == parse.MappingStart) {
+		s.SkipNode()
+		// A recording that this node is part of is not complete any more.
+		b.open = b.open[:0]
+	}
+	return b.skip(ev)
 }
 
 func (b *Binder) setAnchor(name string, start, end, seq int) {
@@ -817,12 +962,6 @@ func (b *Binder) setAnchor(name string, start, end, seq int) {
 		return // an anchor written inside this node redefined the name
 	}
 	b.anchors[name] = anchorDef{logRange{start, end}, seq}
-}
-
-// expand starts replaying the target of the alias event ev. The next event is
-// the first event of the target node.
-func (b *Binder) expand(ev *parse.Event) {
-	b.replays = append(b.replays, replay{ev.AnchorStart, ev.AnchorEnd})
 }
 
 // skip consumes the rest of the node that starts with ev. Aliases are not

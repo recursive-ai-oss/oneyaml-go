@@ -9,8 +9,10 @@ package edit
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
+	"strings"
 
 	"oneyaml.dev/go/internal/cst"
 	"oneyaml.dev/go/internal/parse"
@@ -65,6 +67,57 @@ type Value struct {
 	Items []Value
 }
 
+// SecondaryTags counts the "!!" tags v and the values below it keep, and the
+// bytes of their names after the handle.
+func (v *Value) SecondaryTags() (tags, names int) {
+	for stack := []*Value{v}; len(stack) > 0; {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if strings.HasPrefix(x.Tag, "!!") {
+			tags++
+			names += len(x.Tag) - 2
+		}
+		for i := range x.Items {
+			stack = append(stack, &x.Items[i])
+		}
+	}
+	return tags, names
+}
+
+// Indented is the indentation v takes when it is written in block style at
+// column col: every line it starts is indented to that column and step more for
+// each level below v.
+func (v *Value) Indented(col, step int) int {
+	type at struct {
+		v     *Value
+		depth int
+	}
+	total := int64(0)
+	for stack := []at{{v, 0}}; len(stack) > 0; {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		indent := int64(col) + int64(step)*int64(x.depth)
+		switch x.v.Kind {
+		case Seq:
+			total += indent * int64(len(x.v.Items))
+			for i := range x.v.Items {
+				stack = append(stack, at{&x.v.Items[i], x.depth + 1})
+			}
+		case Map:
+			total += indent * int64(len(x.v.Items)/2)
+			for i := range x.v.Items {
+				stack = append(stack, at{&x.v.Items[i], x.depth + i%2})
+			}
+		case String:
+			if lines := strings.Count(x.v.Text, "\n"); lines > 0 {
+				total += indent * int64(lines+1)
+			}
+		}
+		total = min(total, math.MaxInt32)
+	}
+	return int(total)
+}
+
 // TextHint estimates the bytes v takes when written: its scalar text plus a few
 // bytes of structure for each value. It is a size to reserve, not a bound.
 func (v *Value) TextHint() int {
@@ -95,15 +148,27 @@ func Str(s string) Value { return Value{Kind: String, Text: s} }
 // ScalarKind classifies the scalar node n of t whose decoded text is text: quoted
 // and block scalars are strings, plain ones follow the Core schema, and an
 // explicit core tag decides the type.
-func ScalarKind(t *cst.Tree, src []byte, n int32, text []byte) Kind {
-	return scalarKind(t, src, n, text)
+func (h *Tags) ScalarKind(t *cst.Tree, src []byte, n int32, text []byte) Kind {
+	return h.scalarKind(t, src, n, text)
 }
 
 // scalarKind classifies the scalar node n of t.
-func scalarKind(t *cst.Tree, src []byte, n int32, text []byte) Kind {
+func (h *Tags) scalarKind(t *cst.Tree, src []byte, n int32, text []byte) Kind {
 	nd := &t.Nodes[n]
 	if p := t.PropOf(n); p != nil && p.HasTag() {
-		switch CanonTag(t, src, n) {
+		a, b := h.resolve(t, src, n)
+		x, y, core := secondary(a, b)
+		var name string // of a core tag, or "!"
+		if core {
+			for _, c := range coreTags {
+				if is2(x, y, c[2:]) {
+					name = c
+				}
+			}
+		} else if is2(a, b, "!") {
+			name = "!"
+		}
+		switch name {
 		case "!!str", "!!binary", "!!timestamp", "!":
 			// "!" is the non-specific tag: the scalar is a string (YAML 1.2.2, 6.9.1).
 			return String
@@ -151,6 +216,12 @@ func DecodeScalar(dst []byte, t *cst.Tree, src []byte, n int32) []byte {
 // FromTree converts node n of t into a Value. Anchors are dropped, aliases stay
 // aliases, and tags that the value's kind already implies are dropped.
 func FromTree(t *cst.Tree, src []byte, n int32) (Value, error) {
+	var h Tags
+	return h.FromTree(t, src, n)
+}
+
+// FromTree is FromTree for a caller that converts many nodes of one source.
+func (h *Tags) FromTree(t *cst.Tree, src []byte, n int32) (Value, error) {
 	type frame struct {
 		node int32
 		v    *Value
@@ -164,12 +235,13 @@ func FromTree(t *cst.Tree, src []byte, n int32) (Value, error) {
 		switch nd.Kind {
 		case cst.Scalar:
 			scratch = DecodeScalar(scratch[:0], t, src, n)
-			k := scalarKind(t, src, n, scratch)
+			k := h.scalarKind(t, src, n, scratch)
 			*dst = Value{Kind: k, Text: string(scratch)}
 			if p := t.PropOf(n); p != nil && p.HasTag() {
-				tag := CanonTag(t, src, n)
-				if len(tag) > 2 && tag[:2] == "!!" {
-					switch tag {
+				// The value keeps a core tag that its kind does not imply; no other
+				// tag is built.
+				if _, _, core := secondary(h.resolve(t, src, n)); core {
+					switch tag := h.Canon(t, src, n); tag {
 					case "!!str", "!!int", "!!float", "!!bool", "!!null", "!!map", "!!seq":
 					default:
 						dst.Tag = tag
@@ -237,6 +309,7 @@ func Equal(t *cst.Tree, src []byte, n int32, v *Value) bool {
 		n int32
 		v *Value
 	}
+	var h Tags
 	var scratch []byte
 	work := []pair{{n, v}}
 	for len(work) > 0 {
@@ -250,7 +323,7 @@ func Equal(t *cst.Tree, src []byte, n int32, v *Value) bool {
 			}
 		case cst.Scalar:
 			scratch = DecodeScalar(scratch[:0], t, src, p.n)
-			k := scalarKind(t, src, p.n, scratch)
+			k := h.scalarKind(t, src, p.n, scratch)
 			if k != p.v.Kind {
 				return false
 			}

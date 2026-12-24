@@ -35,7 +35,23 @@ type Unmarshaler interface {
 	UnmarshalYAML(node Node) error
 }
 
+// handedOutText is what a call on the node of ref can hand out beyond what the
+// events below it count: Source and String give the node's whole text, and
+// HeadComment and LineComment its comments.
+func handedOutText(ref bind.NodeRef) int {
+	n := nodeFromRef(ref)
+	if n.nd() == nil {
+		return 0
+	}
+	start, end := n.Span()
+	c := n.ctx()
+	hs, he := c.HeadCommentSpan(n.i)
+	ls, le := c.LineCommentSpan(n.i)
+	return end - start + he - hs + le - ls
+}
+
 func init() {
+	bind.SetHandedOut(handedOutText)
 	bind.SetHookErrorProbe(hookErrorProbe)
 	bind.SetNodeHook(reflect.TypeFor[Unmarshaler](), func(inst any, ref bind.NodeRef) error {
 		return inst.(Unmarshaler).UnmarshalYAML(nodeFromRef(ref))
@@ -86,15 +102,16 @@ type decodeState struct {
 	// propTags holds resolved tags by property index, for a stream built from
 	// recorded events by the decoder; such a stream has no directives to consult.
 	propTags []string
-	// predefs are events of anchored nodes outside the stream's one document that
-	// its aliases refer to.
-	predefs [][]parse.Event
+	// outer is what the stream's one document refers to outside itself.
+	outer *bind.Outer
 
 	// tp resolves tags against the %TAG directives of document tpDoc, as of tpGen.
 	tp     *parse.Parser
-	tpDoc  int
+	tpDoc  int32
 	tpGen  uint32
-	tpFrom int
+	tpFrom int32 // a Document is under 2 GiB
+
+	anchors *anchorIndex // see anchorNames
 
 	// cur remembers the last child found by Node.Item and Node.Entry.
 	cur childCursor
@@ -112,7 +129,7 @@ func nodeFromRef(ref bind.NodeRef) Node {
 		return Node{s: s, i: ref.Node, doc: int32(ref.Doc), gen: s.epoch(), sc: ref.Scope}
 	}
 	s := &docStream{src: ref.Src, tree: *ref.Tree, cfg: configFromBind(ref.Cfg)}
-	s.dec.propTags, s.dec.predefs = ref.Tags, ref.Predefs
+	s.dec.propTags, s.dec.outer = ref.Tags, ref.Outer
 	return Node{s: s, i: ref.Node, sc: ref.Scope}
 }
 
@@ -360,13 +377,62 @@ func (in *treeInput) NodeRef(ev *parse.Event) (bind.NodeRef, bool) {
 	return bind.NodeRef{Tree: &in.s.tree, Src: in.s.src, Node: int32(ev.VersionMajor), Stream: in.s, Doc: in.doc}, true
 }
 
+// Cost implements bind.Input.
+func (in *treeInput) Cost(ev *parse.Event) int {
+	value := 0
+	switch ev.Kind {
+	case parse.Alias:
+		return parse.NodeCost(ev.End-ev.Start-1, 0, 0, 0)
+	case parse.Scalar:
+		value = ev.End - ev.Start
+	}
+	written := 0
+	if ev.TagEnd > ev.TagStart {
+		written = in.TagLen(ev.TagStart, ev.TagEnd, ev.VersionMajor)
+	}
+	return parse.NodeCost(value, ev.AnchorEnd-ev.AnchorStart, written, ev.TagEnd-ev.TagStart)
+}
+
+// TagLen implements bind.Input. A stream built from recorded events holds its
+// tags written out, and the decoder that recorded them has counted each once;
+// what is left to count is a replay, which builds the tag again.
+func (in *treeInput) TagLen(start, end, node int) int {
+	if end <= start {
+		return 0
+	}
+	if tags := in.s.dec.propTags; tags != nil && node > 0 {
+		if node < len(in.s.tree.Nodes) {
+			if p := int(in.s.tree.Nodes[node].Prop); p < len(tags) {
+				return len(tags[p])
+			}
+		}
+		return 0
+	}
+	p, from, err := in.s.tagParser(in.doc)
+	if err != nil {
+		return 0
+	}
+	return p.TagLen(start-from, end-from, 0)
+}
+
 // appendTag appends the resolved form of the tag written at src[ts:te] in
 // document doc. Resolution uses the parser's own directive handling on the text
 // from the end of the previous document, so a %TAG directive applies to its
 // document only, as when the text is parsed.
 func (s *docStream) appendTag(dst []byte, doc, ts, te int) ([]byte, error) {
+	p, from, err := s.tagParser(doc)
+	if err != nil {
+		return dst, err
+	}
+	ev := parse.Event{TagStart: ts - from, TagEnd: te - from}
+	return p.AppendTag(dst, &ev)
+}
+
+// tagParser returns a parser holding the %TAG directives of document doc, and
+// the offset in the stream of the text it reads.
+func (s *docStream) tagParser(doc int) (*parse.Parser, int, error) {
 	d := &s.dec
-	if d.tp == nil || d.tpDoc != doc || d.tpGen != s.gen {
+	if d.tp == nil || int(d.tpDoc) != doc || d.tpGen != s.gen {
 		from := s.docTextFrom(doc)
 		if d.tp == nil {
 			d.tp = parse.New(nil, -1)
@@ -377,31 +443,37 @@ func (s *docStream) appendTag(dst []byte, doc, ts, te int) ([]byte, error) {
 			if err != nil {
 				d.tp.Reset(nil, -1)
 				d.tp = nil
-				return dst, err
+				return nil, 0, err
 			}
 			if ev.Kind == parse.DocumentStart {
 				break
 			}
 		}
-		d.tpDoc, d.tpGen, d.tpFrom = doc, s.gen, from
+		d.tpDoc, d.tpGen, d.tpFrom = int32(doc), s.gen, int32(from)
 	}
-	ev := parse.Event{TagStart: ts - d.tpFrom, TagEnd: te - d.tpFrom}
-	return d.tp.AppendTag(dst, &ev)
+	return d.tp, int(d.tpFrom), nil
 }
 
 // prelude defines the anchors a subtree's aliases need from outside it.
 func (s *docStream) prelude(b *bind.Binder, doc int, root int32) error {
-	for _, evs := range s.dec.predefs {
-		if err := b.Predefine(evs); err != nil {
-			return err
-		}
-	}
-	if len(s.dec.predefs) > 0 || root == s.tree.Docs[doc].Root {
+	if s.dec.outer != nil {
+		b.Borrow(s.dec.outer)
 		return nil
 	}
-	for _, evs := range s.externalAnchors(root) {
-		if err := b.Predefine(evs); err != nil {
-			return err
+	if root == s.tree.Docs[doc].Root {
+		return nil
+	}
+	var w walker
+	for _, n := range s.externalAnchors(root) {
+		w.reset(&s.tree, n)
+		for {
+			ev, ok := w.next()
+			if !ok {
+				break
+			}
+			if err := b.Define(&ev); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -412,25 +484,34 @@ type anchorWork struct {
 	before int32
 }
 
-// externalAnchors returns, in document order, the events of the anchored nodes
-// before root that aliases in the subtree of root refer to, directly or through
-// aliases inside those nodes.
-func (s *docStream) externalAnchors(root int32) [][]parse.Event {
-	t := &s.tree
-	var byName map[string][]int32
-	build := func() {
-		byName = map[string][]int32{}
-		anc := map[int32]bool{}
-		for a := t.Nodes[root].Parent; a != 0; a = t.Nodes[a].Parent {
-			anc[a] = true
-		}
-		for j := int32(1); j < root; j++ {
-			if p := t.PropOf(j); p != nil && p.HasAnchor() && !anc[j] {
+// anchorNames returns the anchored nodes of the stream by name, in order. It is
+// built once for a tree: a hook that decodes asks for it at every call.
+func (s *docStream) anchorNames() map[string][]int32 {
+	if s.dec.anchors == nil || s.dec.anchors.gen != s.gen {
+		s.dec.anchors = &anchorIndex{gen: s.gen, byName: map[string][]int32{}}
+		t := &s.tree
+		for j := 1; j < len(t.Nodes); j++ {
+			if p := t.PropOf(int32(j)); p != nil && p.HasAnchor() {
 				name := string(s.src[p.AnchorStart:p.AnchorEnd])
-				byName[name] = append(byName[name], j)
+				s.dec.anchors.byName[name] = append(s.dec.anchors.byName[name], int32(j))
 			}
 		}
 	}
+	return s.dec.anchors.byName
+}
+
+// anchorIndex is the anchored nodes of the tree of generation gen, by name.
+type anchorIndex struct {
+	gen    uint32
+	byName map[string][]int32
+}
+
+// externalAnchors returns, in document order, the anchored nodes before root that
+// aliases in the subtree of root refer to, directly or through aliases inside
+// those nodes.
+func (s *docStream) externalAnchors(root int32) []int32 {
+	t := &s.tree
+	var around map[int32]bool // the nodes root is inside
 	// needs lists the alias names in the subtree of n that are not defined earlier
 	// inside it.
 	needs := func(n int32) []string {
@@ -465,11 +546,18 @@ func (s *docStream) externalAnchors(root int32) [][]parse.Event {
 	for len(work) > 0 {
 		it := work[len(work)-1]
 		work = work[:len(work)-1]
-		if byName == nil {
-			build()
+		if around == nil {
+			around = map[int32]bool{}
+			for a := t.Nodes[root].Parent; a != 0; a = t.Nodes[a].Parent {
+				around[a] = true
+			}
 		}
-		cands := byName[it.name]
-		k := sort.Search(len(cands), func(i int) bool { return cands[i] >= it.before })
+		cands := s.anchorNames()[it.name]
+		before := min(it.before, root)
+		k := sort.Search(len(cands), func(i int) bool { return cands[i] >= before })
+		for k > 0 && around[cands[k-1]] {
+			k--
+		}
 		if k == 0 {
 			continue
 		}
@@ -482,21 +570,7 @@ func (s *docStream) externalAnchors(root int32) [][]parse.Event {
 		push(j)
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i] < found[j] })
-	out := make([][]parse.Event, 0, len(found))
-	for _, j := range found {
-		var w walker
-		w.reset(t, j)
-		var evs []parse.Event
-		for {
-			ev, ok := w.next()
-			if !ok {
-				break
-			}
-			evs = append(evs, ev)
-		}
-		out = append(out, evs)
-	}
-	return out
+	return found
 }
 
 // walker produces the events of a subtree of a Tree, in order, on an explicit

@@ -4,9 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 
+	"oneyaml.dev/go/internal/cst"
 	"oneyaml.dev/go/internal/edit"
+	"oneyaml.dev/go/internal/parse"
 	"oneyaml.dev/go/internal/patch"
+	"oneyaml.dev/go/internal/scan"
 )
 
 // ErrUndefinedAlias means a value to be written holds an alias whose anchor is not
@@ -29,6 +33,101 @@ func (c *config) aliasBounds(ownNodes, ownBytes int) (nodes, bytes int) {
 		}
 	}
 	return nodes, bytes
+}
+
+// checkTagText holds the written-out tags of a whole text to the alias byte
+// bound, before any of them is built: a Document hands them out on request, so
+// there is no later point at which to refuse.
+func (c *config) checkTagText(tagText int, t *cst.Tree, src []byte, maxDepth int) error {
+	_, max := c.aliasBounds(len(t.Nodes), len(src))
+	if max <= 0 || tagText <= max {
+		return nil
+	}
+	// Read again, only now, to name the tag that went over.
+	p := parse.New(src, maxDepth)
+	sum := 0
+	for {
+		ev, err := p.Next()
+		if err != nil {
+			return limitErr(LimitMaxAliasBytes, tagTextWhat, max, "")
+		}
+		if n := p.TagLen(ev.TagStart, ev.TagEnd, 0); n > max-sum {
+			return limitErr(LimitMaxAliasBytes, tagTextAt(src, ev.TagStart, 0), max, "")
+		} else {
+			sum += n
+		}
+	}
+}
+
+const tagTextWhat = "written-out tag bytes"
+
+// checkAddedTags holds the tags an edit is about to write to the alias byte
+// bound, so that the edited document can be read back under the same options.
+// The tags a value keeps are all "!!name", so only a document that declares its
+// own prefix for "!!" writes them out longer than they are.
+func (s *docStream) checkAddedTags(doc int, ptr string, v *edit.Value) *LimitError {
+	tags, names := v.SecondaryTags()
+	if tags == 0 || doc < 0 || doc >= len(s.tree.Docs) {
+		return nil
+	}
+	s.tree.Settle()
+	prefix := edit.SecondaryPrefix(&s.tree, s.src, s.tree.Docs[doc].Root)
+	_, max := s.cfg.aliasBounds(len(s.tree.Nodes), len(s.src))
+	if prefix == nil || max <= 0 {
+		return nil
+	}
+	add := addSat(mulSat(tags, len(prefix)), names) - s.tagLeaving
+	// tagText is at least what the stream holds: a removal does not lower it. It
+	// is counted again from the text only when the bound seems to be reached.
+	if s.tagText == 0 || add > max-s.tagText {
+		s.tagText = writtenTags(s.src)
+		if s.ed != nil {
+			s.ed.work.bytes += len(s.src)
+		}
+	}
+	if add > 0 && add > max-s.tagText {
+		return limitErr(LimitMaxAliasBytes, tagTextWhat, max, ptr)
+	}
+	s.tagText += add
+	return nil
+}
+
+// writtenTags is the written-out length of the tags under declared %TAG handles
+// in src.
+func writtenTags(src []byte) int {
+	p := parse.New(src, -1)
+	for {
+		if _, err := p.Next(); err != nil {
+			return p.Written()
+		}
+	}
+}
+
+// declaredTagText is the written-out length of the tags under declared handles on
+// node n of document doc and on the nodes below it.
+func (s *docStream) declaredTagText(c *edit.Ctx, doc int, n int32) int {
+	s.tree.Settle()
+	if edit.SecondaryPrefix(&s.tree, s.src, s.tree.Docs[doc].Root) == nil {
+		return 0
+	}
+	p, from, err := s.tagParser(doc)
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for i, last := n, c.LastDescendant(n); i <= last; i++ {
+		if pr := s.tree.PropOf(i); pr != nil && pr.HasTag() {
+			total += p.TagLen(int(pr.TagStart)-from, int(pr.TagEnd)-from, 0)
+		}
+	}
+	return total
+}
+
+// tagTextAt names the bound and the position of the tag at src[off:] that went
+// over it. lineBase is the number of lines that came before src.
+func tagTextAt(src []byte, off, lineBase int) string {
+	e := scan.NewError(src, off, scan.Syntax, "")
+	return tagTextWhat + " (line " + strconv.Itoa(e.Line+lineBase) + ", column " + strconv.Itoa(e.Column) + ")"
 }
 
 // copier returns the settings for writing out values read from the stream s, at

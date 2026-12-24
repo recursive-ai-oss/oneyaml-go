@@ -17,6 +17,17 @@ var V3 func() any
 // indent. The root package sets it in init.
 var V3Compact func() any
 
+// NodeCost and ParsedTagText let k8syaml, which follows aliases itself, count
+// against the alias byte bound as the decoder does. They hold a
+// func(oneyaml.Node) int, the parse.NodeCost of a node, and a
+// func(*oneyaml.Document) int, the written-out tags that Parse counted.
+var NodeCost, ParsedTagText any
+
+// TestMaxAliasNodes and TestMaxAliasBytes replace the alias bounds of the compat
+// packages when positive. Only tests set them: the compat packages take no
+// options, and their default bounds are too large to test against quickly.
+var TestMaxAliasNodes, TestMaxAliasBytes int
+
 // Item is one type error collected while a document was read.
 type Item struct {
 	Line, Column int

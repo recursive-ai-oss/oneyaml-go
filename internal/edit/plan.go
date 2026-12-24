@@ -175,6 +175,19 @@ func (c *Ctx) discover(l *layout, par int32) {
 	}
 }
 
+// WriteStep is the widest step by which a value written into container par, or
+// into the document itself (par 0), indents each of its levels: the layout an
+// edit there takes from the document, as the writer does.
+func (c *Ctx) WriteStep(par int32) int {
+	step := 2
+	for _, p := range [2]int32{par, c.T.Nodes[par].Parent} {
+		l := c.newLayout(int(c.T.Nodes[p].Start), Options{})
+		c.discover(l, p)
+		step = max(step, l.step, l.seqOff)
+	}
+	return step
+}
+
 // ownStep returns how far block mapping m is indented past the key it is the
 // value of, or 0 when it is not the value of a key in a block mapping (the
 // root, a sequence item, a flow collection).
@@ -296,7 +309,7 @@ func (c *Ctx) stringStyle(n int32) (scan.Style, bool) {
 			}
 		}
 		c.scratch = DecodeScalar(c.scratch[:0], c.T, c.Src, n)
-		if scalarKind(c.T, c.Src, n, c.scratch) == String {
+		if new(Tags).scalarKind(c.T, c.Src, n, c.scratch) == String {
 			return scan.Plain, true
 		}
 	}

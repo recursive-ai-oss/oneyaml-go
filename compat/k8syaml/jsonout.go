@@ -20,6 +20,35 @@ var safeJSON = func() (t [utf8.RuneSelf]bool) {
 	return
 }()
 
+// jsonStringLen is len(appendJSONString(nil, s)) without the quotes, stated
+// before anything is written.
+func jsonStringLen(s []byte) int {
+	n := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			switch {
+			case safeJSON[b]:
+				n++
+			case b == '\\' || b == '"' || b == '\b' || b == '\f' || b == '\n' || b == '\r' || b == '\t':
+				n += 2
+			default:
+				n += 6
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1, r == '\u2028', r == '\u2029':
+			n += 6
+		default:
+			n += size
+		}
+		i += size
+	}
+	return n
+}
+
 // appendJSONString appends s as a JSON string literal, escaping exactly what
 // encoding/json does with its default settings: the HTML characters, control
 // characters, U+2028 and U+2029, and invalid UTF-8 (written as U+FFFD).

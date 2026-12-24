@@ -191,7 +191,11 @@ func convertError(err error, src []byte, cfg *config, lineBase, offBase int) err
 				le.Path = e.FullPath()
 				return le
 			}
-			return limitErr(Limit(e.Limit), e.What, e.Max, e.FullPath())
+			what := e.What
+			if e.Category == bind.TagText {
+				what = tagTextAt(src, e.Offset, lineBase)
+			}
+			return limitErr(Limit(e.Limit), what, e.Max, e.FullPath())
 		case bind.KindSyntax:
 			if Category(e.Category) == CategoryDuplicateKey {
 				// Keys written differently that read as one float are not duplicates.

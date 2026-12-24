@@ -316,8 +316,16 @@ func (c *Ctx) keyIs(k int32, tok string) bool {
 			return string(in) == tok
 		}
 	}
+	c.decodedKey(len(raw))
 	c.scratch = DecodeScalar(c.scratch[:0], c.T, c.Src, k)
 	return string(c.scratch) == tok
+}
+
+// decodedKey counts a key that a search of merge sources had to decode.
+func (c *Ctx) decodedKey(n int) {
+	if ca := c.Cache; ca != nil && ca.merging {
+		ca.MergeText += int32(n)
+	}
 }
 
 // KeyText returns the decoded text of a key node.

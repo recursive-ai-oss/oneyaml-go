@@ -75,12 +75,10 @@ func (p *Parser) directive(s, e int) error {
 				return p.errAt(i, "invalid character in a tag handle")
 			}
 		}
-		for _, d := range p.tags {
-			if string(b[d.hs:d.he]) == string(b[hs:he]) {
-				return p.errAt(hs, "found a duplicate %TAG directive")
-			}
+		if p.handleIndex(b[hs:he]) >= 0 {
+			return p.errAt(hs, "found a duplicate %TAG directive")
 		}
-		p.tags = append(p.tags, tagDirective{hs, he, ps, pe})
+		p.addDirective(tagDirective{hs, he, ps, pe})
 	}
 	return nil
 }
@@ -124,13 +122,52 @@ const defaultTagPrefix = "tag:yaml.org,2002:"
 // current document. It returns the prefix as a span of the source; found is
 // false when only a default applies (see defaultPrefix).
 func (p *Parser) lookupPrefix(s, e int) (ps, pe int, found bool) {
-	for i := len(p.tags) - 1; i >= 0; i-- {
-		d := p.tags[i]
-		if string(p.src[d.hs:d.he]) == string(p.src[s:e]) {
-			return d.ps, d.pe, true
+	// One tag is looked up several times over: to check it, to count it and to
+	// build it. s is where the tag starts, which names it.
+	if p.hitAt == s+1 {
+		return p.hitPS, p.hitPE, p.hitPE > 0
+	}
+	if i := p.handleIndex(p.src[s:e]); i >= 0 {
+		ps, pe = p.tags[i].ps, p.tags[i].pe
+	}
+	p.hitAt, p.hitPS, p.hitPE = s+1, ps, pe
+	return ps, pe, pe > 0
+}
+
+// fewDirectives is how many %TAG handles are compared one by one; more than
+// that are looked up in a map, so that reading a document does not take time that
+// grows with tags times directives.
+const fewDirectives = 8
+
+// handleIndex returns the index in p.tags of the directive for handle, or -1.
+func (p *Parser) handleIndex(handle []byte) int {
+	if len(p.tags) > fewDirectives {
+		p.compared++
+		if i, ok := p.byHandle[string(handle)]; ok {
+			return i
+		}
+		return -1
+	}
+	for i, d := range p.tags {
+		p.compared++
+		if string(p.src[d.hs:d.he]) == string(handle) {
+			return i
 		}
 	}
-	return 0, 0, false
+	return -1
+}
+
+func (p *Parser) addDirective(d tagDirective) {
+	p.tags = append(p.tags, d)
+	switch n := len(p.tags); {
+	case n == fewDirectives+1:
+		p.byHandle = make(map[string]int, 2*n)
+		for i, d := range p.tags {
+			p.byHandle[string(p.src[d.hs:d.he])] = i
+		}
+	case n > fewDirectives+1:
+		p.byHandle[string(p.src[d.hs:d.he])] = n - 1
+	}
 }
 
 // defaultPrefix returns the prefix of the primary "!" and secondary "!!"
@@ -166,6 +203,35 @@ func (p *Parser) checkTag(s, e int) error {
 	}
 	return nil
 }
+
+// TagLen returns the length of the written-out form of the tag at src[s:e] when
+// it uses a handle that a %TAG directive of the current document declares: the
+// prefix plus the suffix as written. It returns 0 for every other tag, and builds no text.
+// Like AppendTag it must be called while the tag's document is current. It takes
+// the span and not the event so that asking through an interface does not move
+// the caller's event to the heap. The last argument is for inputs that replay
+// recorded events; a parser has no use for it.
+func (p *Parser) TagLen(s, e, _ int) int {
+	if len(p.tags) == 0 || e <= s {
+		return 0
+	}
+	return p.declaredLen(s, e)
+}
+
+func (p *Parser) declaredLen(s, e int) int {
+	hEnd, verbatim := p.splitTag(s, e)
+	if verbatim || hEnd == e && e-s == 1 {
+		return 0
+	}
+	if ps, pe, ok := p.lookupPrefix(s, hEnd); ok {
+		return pe - ps + e - hEnd
+	}
+	return 0
+}
+
+// Written returns the sum of TagLen over the tags read since Reset, held at the
+// largest int when it would pass it.
+func (p *Parser) Written() int { return p.written }
 
 // AppendTag appends the resolved tag of ev to dst: the %TAG prefix (or the
 // default for "!" and "!!") followed by the percent-decoded suffix. A verbatim

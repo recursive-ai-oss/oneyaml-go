@@ -1,8 +1,10 @@
 package oneyaml
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -171,7 +173,8 @@ func (s *docStream) yamlPatchOps(text []byte) (ops []patch.Op, bad int, err erro
 // reports the JSON error; otherwise err says why the value is refused, if it is.
 func (s *docStream) yamlPatchValue(text []byte, seqOnly bool) (v edit.Value, err error, ok bool) {
 	var t cst.Tree
-	if berr := cst.Build(&t, text, s.depth()); berr != nil {
+	tagText, berr := cst.BuildCounted(&t, text, s.depth())
+	if berr != nil {
 		derr := docSyntaxError(berr, s.cfg.limits)
 		if le, isLimit := derr.(*LimitError); isLimit {
 			if le.Limit == LimitMaxDepth && le.Max >= edit.MaxValueDepth {
@@ -182,6 +185,9 @@ func (s *docStream) yamlPatchValue(text []byte, seqOnly bool) (v edit.Value, err
 		}
 		// The text is not JSON and not YAML either; the YAML error says where.
 		return v, fmt.Errorf("%w: %s", patch.ErrSyntax, derr), true
+	}
+	if terr := s.cfg.checkTagText(tagText, &t, text, s.depth()); terr != nil {
+		return v, terr, true
 	}
 	if len(t.Docs) != 1 {
 		return v, nil, false
@@ -208,7 +214,7 @@ func (s *docStream) yamlPatchValue(text []byte, seqOnly bool) (v edit.Value, err
 	// The decoder's own rules decide which keys repeat (1 and 0x1, null and ~),
 	// so a patch value never writes a mapping the document could not be read from.
 	var probe any
-	if derr := Unmarshal(text, &probe, Limits(s.cfg.limits)); derr != nil {
+	if derr := Unmarshal(text, &probe, s.sameLimits()); derr != nil {
 		var le *LimitError
 		if errors.As(derr, &le) {
 			return v, le, true
@@ -225,6 +231,7 @@ func (s *docStream) yamlPatchValue(text []byte, seqOnly bool) (v edit.Value, err
 // are set whole, so that the same text means the same thing at any depth. Write
 // such a name quoted. Collections and aliases as keys are refused elsewhere.
 func stringKeysOnly(t *cst.Tree, src []byte) error {
+	var tags edit.Tags
 	var kids []int32
 	for i := 1; i < len(t.Nodes); i++ {
 		if t.Nodes[i].Kind != cst.Mapping {
@@ -236,7 +243,7 @@ func stringKeysOnly(t *cst.Tree, src []byte) error {
 			if t.Nodes[k].Kind != cst.Scalar {
 				continue
 			}
-			kv, err := edit.FromTree(t, src, k)
+			kv, err := tags.FromTree(t, src, k)
 			if err == nil && kv.Kind != edit.String {
 				return scan.NewError(src, int(t.Nodes[k].Start), scan.Syntax, "a merge patch member name must be a string; quote it: "+strconv.Quote(string(src[t.Nodes[k].Start:t.Nodes[k].End])))
 			}
@@ -448,13 +455,13 @@ func (s *docStream) removeRun(doc int, steps []patchStep) (made, run int) {
 func (s *docStream) applyStep(doc int, st *patchStep, b *patchBudget) error {
 	switch st.op {
 	case "add":
-		return b.afterWrite(s, st, s.edit(doc, opAdd, st.path, &st.val))
+		return b.afterWrite(s, st, s.write(b, doc, opAdd, st.path, &st.val))
 	case "replace":
-		return b.afterWrite(s, st, s.edit(doc, opReplace, st.path, &st.val))
+		return b.afterWrite(s, st, s.write(b, doc, opReplace, st.path, &st.val))
 	case "remove":
 		return s.edit(doc, opRemove, st.path, nil)
 	case "test":
-		return s.testStep(doc, st)
+		return s.testStep(doc, st, b)
 	case "copy", "move":
 		return s.relocate(doc, st, b)
 	}
@@ -464,6 +471,15 @@ func (s *docStream) applyStep(doc int, st *patchStep, b *patchBudget) error {
 // errPatchPointer is what a malformed pointer in a patch reports: the patch is
 // invalid, and the pointer is the reason.
 var errPatchPointer = fmt.Errorf("%w: %w", ErrInvalidPatch, ErrInvalidPointer)
+
+// sameLimits gives a read the bounds of this stream as they stand. Limits would
+// not: there a zero field keeps the default, where here it is no bound.
+func (s *docStream) sameLimits() Option {
+	return func(c *config) {
+		c.limits, c.aliasRatio = s.cfg.limits, s.cfg.aliasRatio
+		c.exactNodes, c.exactBytes = s.cfg.exactNodes, s.cfg.exactBytes
+	}
+}
 
 func (s *docStream) fail(st *patchStep, kind error) error {
 	return &EditError{Op: st.op, Pointer: st.path, From: st.from, Kind: kind}
@@ -486,7 +502,7 @@ func (s *docStream) attach(c *edit.Ctx) {
 	c.Cache = ca
 }
 
-func (s *docStream) testStep(doc int, st *patchStep) error {
+func (s *docStream) testStep(doc int, st *patchStep, b *patchBudget) error {
 	toks, err := pointer.Parse(st.path)
 	if err != nil {
 		return s.fail(st, ErrInvalidPointer)
@@ -496,15 +512,24 @@ func (s *docStream) testStep(doc int, st *patchStep) error {
 	}
 	c := s.ctx(doc)
 	c.Merge = s.cfg.mergeKeys
+	read := s.mergeText()
 	loc, err := c.Resolve(toks, false)
 	if err != nil {
 		return s.fail(st, editKind(err))
 	}
+	if err := b.chargeText(s, st, s.mergeText()-read); err != nil {
+		return err
+	}
 	if loc.Node == 0 {
 		return s.fail(st, fmt.Errorf("%w: nothing at %s", ErrNotFound, st.path))
 	}
-	ok, err := patch.Equal(c, loc.Node, &st.val, s.aliasBudget())
+	// What the test reads through aliases counts with the patch's copies.
+	ok, err := patch.Equal(c, loc.Node, &st.val, s.aliasBudget(), b.maxCopy, &b.copied)
 	if err != nil {
+		var be *patch.BudgetError
+		if errors.As(err, &be) {
+			return s.fail(st, limitErr(LimitMaxAliasBytes, "alias expansion bytes", be.Max, st.path))
+		}
 		return s.fail(st, limitErr(LimitMaxAliasNodes, "alias expansion nodes", s.aliasBudget(), st.path))
 	}
 	if !ok {
@@ -536,6 +561,7 @@ func (s *docStream) relocate(doc int, st *patchStep, b *patchBudget) error {
 	// merged value, and a move tells a key that only a merge brings in (a write
 	// into the merge source, refused) from a missing one.
 	c.Merge = s.cfg.mergeKeys
+	read := s.mergeText()
 	loc, err := c.Resolve(fromToks, move)
 	c.Merge = false
 	if err != nil {
@@ -543,6 +569,9 @@ func (s *docStream) relocate(doc int, st *patchStep, b *patchBudget) error {
 	}
 	if loc.Merged {
 		return s.fail(st, editKind(edit.MergedKeyError(loc.Tok)))
+	}
+	if err := b.chargeText(s, st, s.mergeText()-read); err != nil {
+		return err
 	}
 	if loc.Node == 0 {
 		return s.fail(st, fmt.Errorf("%w: nothing at %s", ErrNotFound, st.from))
@@ -635,12 +664,23 @@ func (s *docStream) relocate(doc int, st *patchStep, b *patchBudget) error {
 	if b.maxCopy > 0 {
 		cp.MaxWritten = max(b.maxCopy-b.copied, 1)
 	}
+	if cp.MaxNodes > 0 {
+		cp.MaxNodes = max(cp.MaxNodes-b.nodes, 1)
+	}
 	v, err := cp.Value(loc.Node)
 	if err == nil {
 		b.copied += cp.Written
+		// Nodes add up over the steps as bytes do: an empty one costs no bytes.
+		b.nodes += cp.Produced
 	}
 	if err == nil {
-		err = s.edit(doc, opAdd, st.path, &v)
+		if addFirst {
+			// The source is still there while the value is added. Its tags leave
+			// with it, so they are not counted twice.
+			s.tagLeaving = s.declaredTagText(c, doc, loc.Node)
+		}
+		err = s.write(b, doc, opAdd, st.path, &v)
+		s.tagLeaving = 0
 	}
 	if err == nil && addFirst {
 		err = s.edit(doc, opRemove, st.from, nil)
@@ -657,6 +697,7 @@ type patchBudget struct {
 	maxDoc  int // the largest document a step may leave (the input limit), or 0
 	maxCopy int // the most text copies may add up to, or 0
 	copied  int
+	nodes   int // made by writing aliases out
 }
 
 func (s *docStream) initBudget(b *patchBudget) {
@@ -664,6 +705,61 @@ func (s *docStream) initBudget(b *patchBudget) {
 	// The same bound as for alias expansion: the document's own size times the
 	// configured multiple, but never below the limit.
 	_, b.maxCopy = s.cfg.aliasBounds(len(s.tree.Nodes), len(s.src))
+}
+
+// write is s.edit for a value that a patch writes: its indentation is counted
+// first.
+func (s *docStream) write(b *patchBudget, doc int, op editKindOp, ptr string, v *edit.Value) error {
+	if le := s.chargeIndent(b, doc, ptr, v); le != nil {
+		return &EditError{Op: op.name(), Pointer: ptr, Kind: le}
+	}
+	return s.edit(doc, op, ptr, v)
+}
+
+// chargeIndent counts the indentation that writing v at ptr adds, before it is
+// written: a value with many short lines put at a deep place grows with the
+// product of the two.
+func (s *docStream) chargeIndent(b *patchBudget, doc int, ptr string, v *edit.Value) *LimitError {
+	if b.maxCopy <= 0 || doc < 0 || doc >= len(s.tree.Docs) || v.IsScalar() && !strings.Contains(v.Text, "\n") {
+		return nil
+	}
+	toks, err := pointer.Parse(ptr)
+	if err != nil {
+		return nil // the edit reports it
+	}
+	s.tree.Settle()
+	c := s.ctx(doc)
+	loc, err := c.Resolve(toks, true)
+	if err != nil || loc.Parent != 0 && s.tree.Nodes[loc.Parent].Flow {
+		return nil // flow text is not indented
+	}
+	col := 0
+	if loc.Parent != 0 {
+		start := int(s.tree.Nodes[loc.Parent].Start)
+		col = start - 1 - bytes.LastIndexByte(s.src[:start], '\n')
+	}
+	// The step is the one the writer will take from the document.
+	step := c.WriteStep(loc.Parent)
+	n := v.Indented(col+step, step)
+	b.copied += min(n, math.MaxInt-b.copied)
+	if b.copied > b.maxCopy {
+		return limitErr(LimitMaxAliasBytes, "indented patch text", b.maxCopy, ptr)
+	}
+	return nil
+}
+
+// mergeText is the count of key text that merge searches of the stream have
+// decoded; see edit.Cache.MergeText.
+func (s *docStream) mergeText() int { return int(s.es().cache.MergeText) }
+
+// chargeText counts text that a patch made from the document again: what a test
+// or a lookup read from the sources of merge keys.
+func (b *patchBudget) chargeText(s *docStream, st *patchStep, n int) error {
+	b.copied += min(n, math.MaxInt-b.copied)
+	if b.maxCopy > 0 && b.copied > b.maxCopy {
+		return s.fail(st, limitErr(LimitMaxAliasBytes, "patch copy bytes", b.maxCopy, st.path))
+	}
+	return nil
 }
 
 // chargeCopy accounts for n bytes about to be copied.

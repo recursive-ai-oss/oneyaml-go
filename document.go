@@ -78,6 +78,11 @@ type docStream struct {
 	// gen counts changes to the tree; a Node from an earlier generation is stale.
 	gen uint32
 
+	// tagText is an upper bound of the written-out tags the stream holds, 0 until
+	// an edit needs it, and tagLeaving the part that a move is about to remove;
+	// see checkAddedTags.
+	tagText, tagLeaving int
+
 	dec decodeState // see document_decode.go
 	// rng holds the loops over Items and Entries that are running (see node.go),
 	// and rngID numbers them. The first live in the stream, in a few fixed slots,
@@ -212,13 +217,19 @@ func (s *docStream) depth() int {
 
 // buildTree parses src into t and counts the work.
 func (s *docStream) buildTree(t *cst.Tree, src []byte, maxDepth int) error {
+	_, err := s.buildCounted(t, src, maxDepth)
+	return err
+}
+
+// buildCounted is buildTree, and also returns what cst.BuildCounted counts.
+func (s *docStream) buildCounted(t *cst.Tree, src []byte, maxDepth int) (tagText int, err error) {
 	if s.ed == nil {
-		return cst.Build(t, src, maxDepth)
+		return cst.BuildCounted(t, src, maxDepth)
 	}
 	s.ed.work.bytes += len(src)
-	err := cst.Build(t, src, maxDepth)
+	tagText, err = cst.BuildCounted(t, src, maxDepth)
 	s.ed.work.nodes += len(t.Nodes)
-	return err
+	return tagText, err
 }
 
 func (s *docStream) build() error {
@@ -242,16 +253,21 @@ func (s *docStream) build() error {
 			}
 		}
 		b.Finish()
-		return s.checkLimits()
+		return s.checkLimits(p.Written())
 	}
-	if err := s.buildTree(&s.tree, s.src, s.depth()); err != nil {
+	tagText, err := s.buildCounted(&s.tree, s.src, s.depth())
+	if err != nil {
 		return docSyntaxError(err, s.cfg.limits)
 	}
-	return s.checkLimits()
+	return s.checkLimits(tagText)
 }
 
-func (s *docStream) checkLimits() error {
+func (s *docStream) checkLimits(tagText int) error {
 	lim := s.cfg.limits
+	s.tagText = tagText
+	if err := s.cfg.checkTagText(tagText, &s.tree, s.src, s.depth()); err != nil {
+		return err
+	}
 	if lim.MaxDocuments > 0 && len(s.tree.Docs) > lim.MaxDocuments {
 		return limitErr(LimitMaxDocuments, "documents per stream", lim.MaxDocuments, "")
 	}
@@ -454,6 +470,11 @@ func (o editKindOp) name() string {
 // edit applies one operation to document doc and commits it only if the result
 // parses and reads back as intended.
 func (s *docStream) edit(doc int, op editKindOp, ptr string, v *edit.Value) error {
+	if v != nil {
+		if le := s.checkAddedTags(doc, ptr, v); le != nil {
+			return &EditError{Op: op.name(), Pointer: ptr, Kind: le}
+		}
+	}
 	s.freezeRanges()
 	gen := s.gen
 	err := s.editTree(doc, op, ptr, v)
@@ -989,6 +1010,7 @@ func (s *docStream) lose() {
 // restore puts a snapshot back. It returns an error only if the text of the
 // snapshot does not parse, which does not happen; the stream then stays as it is.
 func (s *docStream) restore(sn docSnapshot) error {
+	s.tagText = 0 // the older text may hold more tags than were last counted
 	switch {
 	case sn.tree != nil:
 		s.tree = *sn.tree

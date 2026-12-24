@@ -1,6 +1,7 @@
 package patch
 
 import (
+	"math"
 	"strconv"
 
 	"oneyaml.dev/go/internal/cst"
@@ -23,14 +24,18 @@ type Copy struct {
 	// inside it are gone from New.
 	Moved int32
 	// MaxNodes bounds the nodes produced by writing aliases out (0: a large
-	// bound), and MaxBytes the scalar bytes they hold (0: none).
+	// bound), and MaxBytes what they cost (0: none; see parse.NodeCost).
 	MaxNodes, MaxBytes int
-	// MaxWritten bounds the text that writing aliases out adds to the value (0:
-	// none). The bound is counted in bytes of the anchored values, so it covers
-	// what is written and not only the scalars inside. Written receives that
-	// total once Value has run, for the caller to charge to a patch-wide bound.
+	// MaxWritten is the part of a patch-wide bound that is left for the same cost
+	// (0: none). Written receives the total once Value has run, for the caller to
+	// charge to that bound.
 	MaxWritten int
 	Written    int
+	// Produced receives the nodes that writing aliases out made, for the caller
+	// to count against a bound over several values.
+	Produced int
+
+	tags edit.Tags // of Old
 }
 
 // BudgetError reports which bound writing aliases out went past. It matches
@@ -64,7 +69,7 @@ func (e *UndefinedAliasError) Error() string {
 // anchor holds. An alias with no anchor in Old is refused (UndefinedAliasError).
 func (c *Copy) Value(n int32) (edit.Value, error) {
 	t, src := c.Old.T, c.Old.Src
-	v, err := edit.FromTree(t, src, n)
+	v, err := c.tags.FromTree(t, src, n)
 	if err != nil {
 		return v, err
 	}
@@ -115,7 +120,7 @@ func (c *Copy) Value(n int32) (edit.Value, error) {
 		if keep(j.dst.Text, anchor) {
 			continue
 		}
-		sub, err := edit.FromTree(t, src, anchor)
+		sub, err := c.tags.FromTree(t, src, anchor)
 		if err != nil {
 			return v, err
 		}
@@ -213,7 +218,23 @@ func (c *Copy) charge(n int32, keep func(string, int32) bool) error {
 	if budget <= 0 {
 		budget = hardCap
 	}
-	produced, bytes, written := 0, 0, 0
+	produced, bytes := 0, 0
+	// A copy writes the tags of the value once more, the tag of n included, which
+	// lies outside the text a patch counts as copied. A move repeats nothing: a
+	// tag it writes out longer was counted when the document was read.
+	if c.Moved == 0 && (c.MaxBytes > 0 || c.MaxWritten > 0) {
+		for i, last := n, c.Old.LastDescendant(n); i <= last; i++ {
+			bytes += min(c.tags.TagCost(t, src, i), math.MaxInt-bytes)
+		}
+		if c.MaxBytes > 0 && bytes > c.MaxBytes {
+			return &BudgetError{What: "bytes", Max: c.MaxBytes}
+		}
+		if c.MaxWritten > 0 && bytes > c.MaxWritten {
+			return &BudgetError{What: "written", Max: c.MaxWritten}
+		}
+	}
+	// An anchor repeated by many aliases is measured once.
+	var measured map[int32]int
 	work := aliasNodes(t, n)
 	for len(work) > 0 {
 		a := work[len(work)-1]
@@ -231,27 +252,27 @@ func (c *Copy) charge(n int32, keep func(string, int32) bool) error {
 		if produced > budget {
 			return &BudgetError{What: "nodes", Max: budget}
 		}
-		written += int(t.Nodes[anchor].End - t.Nodes[anchor].Start)
-		if c.MaxBytes > 0 {
-			for i := anchor; i <= last; i++ {
-				if nd := &t.Nodes[i]; nd.Kind == cst.Scalar {
-					bytes += int(nd.End - nd.Start)
+		if c.MaxBytes > 0 || c.MaxWritten > 0 {
+			cost, ok := measured[anchor]
+			if !ok {
+				for i := anchor; i <= last; i++ {
+					cost += min(c.tags.NodeCost(t, src, i), math.MaxInt-cost)
 				}
+				if measured == nil {
+					measured = map[int32]int{}
+				}
+				measured[anchor] = cost
 			}
-			if bytes > c.MaxBytes {
+			bytes += min(cost, math.MaxInt-bytes)
+			if c.MaxBytes > 0 && bytes > c.MaxBytes {
 				return &BudgetError{What: "bytes", Max: c.MaxBytes}
 			}
-		}
-		// With a per-value byte bound the walk is already cut off by it, and that
-		// bound reports first; without one this keeps the walk short.
-		if c.MaxBytes <= 0 && c.MaxWritten > 0 && written > c.MaxWritten {
-			return &BudgetError{What: "written", Max: c.MaxWritten}
+			if c.MaxWritten > 0 && bytes > c.MaxWritten {
+				return &BudgetError{What: "written", Max: c.MaxWritten}
+			}
 		}
 		work = append(work, aliasNodes(t, anchor)...)
 	}
-	if c.MaxWritten > 0 && written > c.MaxWritten {
-		return &BudgetError{What: "written", Max: c.MaxWritten}
-	}
-	c.Written = written
+	c.Written, c.Produced = bytes, produced
 	return nil
 }

@@ -47,7 +47,7 @@ if errors.As(err, &le) {
 |---|---|
 | `MaxDepth` | nesting of collections, in input and when writing |
 | `MaxAliasNodes` | nodes produced by expanding aliases; with `MergeKeys()`, also the keys a lookup reads in `<<` merge sources |
-| `MaxAliasBytes` | scalar bytes produced by expanding aliases, and the bytes a patch copies |
+| `MaxAliasBytes` | the values, anchor names and long tags that aliases bring in again, the written-out tags of a `%TAG` handle, and the bytes a patch copies |
 | `MaxInputBytes` | the size of the input, and of the document after an edit or patch, in the document's own encoding |
 | `MaxScalarBytes` | the length of one scalar |
 | `MaxDocuments` | documents in one stream |
@@ -55,6 +55,19 @@ if errors.As(err, &le) {
 | `MaxPatchWorkRatio` | text one patch's edits may read again, as a multiple of the document plus the patch ([Bounds](patches.md#bounds)) |
 
 An alias bound left at its default grows with the document: it is never less than ten times the document's own nodes or bytes (two times with `Untrusted()`), so a large document that reuses its anchors is not refused. A bound you set applies exactly.
+
+`MaxAliasBytes` bounds the text that aliases, tags and patches add to what is in the document. It is counted before the text is made:
+
+- **An alias brings a node in again.** Every node reached through an alias counts its value, its anchor name and its tag: the longer of the tag as written and its written-out length, if that is more than 32 bytes. It is counted when reading, when an edit or patch copies or writes aliases out, in a patch `test`, and in both compat packages. JSON made from such a value (by `compat/k8syaml`, or for an `UnmarshalJSON` method) counts as it is escaped. An `UnmarshalYAML` method given a node through an alias also counts the node's source text and comments.
+- **A tag is written out longer than it stands.** In a document that declares `%TAG`, every tag that uses a declared handle counts its written-out length (the prefix plus the suffix) as it is read. `Parse` counts the tags of the whole stream; `Unmarshal` and a `Decoder` count each document. An edit that writes tags under a prefix the document declares is refused when they and the tags already in the document come to more than the bound; the tags of a value it replaces still count. A patch `copy` counts the tags it writes again.
+- **A patch writes a value deeper.** The indentation that a patch or merge patch adds to what it writes counts, as do the keys its operations read again through merge keys.
+
+Nodes are bounded with the bytes, by `MaxAliasNodes`, and over all the operations of one patch. When a tag read from the text goes over, the error's `What` gives its line and column.
+
+Two things are not counted:
+
+- `Node.Target` (and in `compat/yamlv3` the `Alias` field of a `Node`) hands your program the node an alias names, and calls such as `Value`, `Anchor`, `TagAsWritten` and `ExplicitTag` cannot return an error. Following aliases yourself can repeat text without limit: one call returns at most one node's text, so count what you keep when the input is not yours.
+- Indentation of deeply nested data that your program writes itself, with `Marshal`, `Set` or `compat/k8syaml`'s `JSONToYAML`, can make the output much longer than what you gave.
 
 A bound that is hit is a `*LimitError`, inside an `*EditError` for an edit or patch. `Limit` names the field (`LimitMaxDepth`), `Max` holds the bound, `Option` names the option that raises it, and `Path` points to the value where it was hit, when there is one. `errors.Is` matches `ErrLimit` and a sentinel for each limit:
 
@@ -87,7 +100,8 @@ An option that does not concern a call is ignored. Patches take no options of th
 | `YAML11Strings` | ignored | kept for edits | ignored | quotes new strings | ignored (`Marshal` always quotes) |
 | `Indent` | ignored | ignored (edits follow the file) | ignored | ignored | applies |
 | `MaxDepth` | applies | applies, and kept | applies | patch text and values | applies |
-| `MaxAliasNodes`, `MaxAliasBytes` | applies | kept | applies | copies and written-out aliases | ignored |
+| `MaxAliasNodes` | applies | kept | applies | copies and written-out aliases | ignored |
+| `MaxAliasBytes` | applies | applies to `%TAG` tags, and kept | applies | patch text, copies and written-out aliases | ignored |
 | `MaxInputBytes` | applies; a `Decoder` counts the whole stream | applies, and kept for edits | no effect | patch text and result | ignored |
 | `MaxScalarBytes` | applies | applies, and kept | applies | not checked on written values | ignored |
 | `MaxDocuments` | `Decoder` only | applies | no effect | no effect | ignored |

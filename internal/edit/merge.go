@@ -76,6 +76,10 @@ func (e *MergeBudgetError) Error() string {
 // aliases read are charged against MaxAliasHops: a search that needs more
 // returns a *MergeBudgetError.
 func (c *Ctx) MergedValue(cn int32, tok string) (int32, error) {
+	if ca := c.Cache; ca != nil {
+		ca.merging = true
+		defer func() { ca.merging = false }()
+	}
 	max := c.MaxAliasHops
 	if max <= 0 {
 		max = 1 << 20

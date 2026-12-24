@@ -49,9 +49,11 @@ type LimitSet struct {
 	// that reuses its anchors is not refused. A value you set with Limits
 	// applies exactly as given.
 	MaxAliasNodes int
-	// MaxAliasBytes is the number of scalar bytes that alias expansion may
-	// produce. When left at zero it is raised with the input size in the same way
-	// as MaxAliasNodes.
+	// MaxAliasBytes is the number of bytes of values, anchor names and long tags
+	// that aliases may bring in again. In a document that declares %TAG, the
+	// written-out length of every tag that uses a declared handle counts against
+	// it too, as does the indentation a patch adds. When left at zero it is
+	// raised with the input size in the same way as MaxAliasNodes.
 	MaxAliasBytes int
 	// MaxInputBytes is the largest input accepted. The text of one patch may be
 	// at most an eighth of it (never less than 64 KiB, never more than the limit
