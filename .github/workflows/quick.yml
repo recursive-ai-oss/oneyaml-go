@@ -44,9 +44,12 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_SHA: ${{ github.sha }}
         run: |
-          # A pull request checks base..head. A push checks before..after, or the
-          # whole history for a new branch or a before commit that is gone.
-          range=HEAD
+          # A pull request checks base..head, a push before..after. Everything else
+          # (a new branch, a before commit that is gone, a weekly run) checks what
+          # main does not have yet, or the newest commit when there is nothing.
+          base=$(git merge-base origin/main HEAD)
+          if [ "$base" = "$(git rev-parse HEAD)" ]; then base=$(git rev-parse HEAD~1); fi
+          range="$base..HEAD"
           if [ "$EVENT" = pull_request ]; then
             range="$BASE_SHA..$HEAD_SHA"
           elif [ -n "$BEFORE" ] && [ -n "${BEFORE//0/}" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
