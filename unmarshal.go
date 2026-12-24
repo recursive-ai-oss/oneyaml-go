@@ -20,6 +20,95 @@ import (
 type session struct {
 	p *parse.Parser
 	b *bind.Binder
+
+	// For a Decoder under limits that cover the whole stream: the alias counts,
+	// made when first needed, and what the stream has given so far. The session
+	// holds them and not the Decoder, which would have to move to the heap.
+	file  *bind.Shared
+	doc   *bind.Doc // of the current document
+	hooks int       // the binder's hook count when that document started
+	// live says doc has been charged by a document that next has not closed.
+	live  bool
+	nodes int // of the documents read before the current one
+	bytes int // consumed, the current segment included
+}
+
+// give starts a segment of a stream that has given bytes bytes so far.
+func (s *session) give(bytes int) {
+	s.bytes = bytes
+	if s.file != nil {
+		s.file.GivenBytes.Store(int64(bytes))
+	}
+	s.hooks = s.b.Hooks()
+	s.b.Count(s, s.nodes)
+}
+
+// begin starts a document. One that did not finish, because a hook panicked and
+// the program recovered, keeps its record: the next one must not count in it.
+func (s *session) begin() {
+	if s.live {
+		s.doc, s.live = nil, false
+		s.b.Count(s, s.nodes)
+	}
+}
+
+// next adds the document just read to what the stream has given and gets ready
+// for the one after it.
+func (s *session) next() {
+	s.nodes += s.b.OwnNodes()
+	if s.file != nil {
+		s.file.GivenNodes.Store(int64(s.nodes))
+	}
+	// A hook may have kept a Node, which goes on counting for its document.
+	// Otherwise nothing holds the record and it serves the next one.
+	if s.b.Hooks() != s.hooks {
+		s.doc = nil
+		s.hooks = s.b.Hooks()
+	} else if s.doc != nil {
+		s.doc.Reuse()
+	}
+	s.live = false
+	s.b.Count(s, s.nodes)
+}
+
+// DocCount returns the record of the current document, making it and the counts
+// of the stream on first use.
+func (s *session) DocCount() *bind.Doc {
+	s.live = true
+	if s.doc == nil {
+		if s.file == nil {
+			s.file, s.doc = bind.NewStream()
+			s.file.GivenNodes.Store(int64(s.nodes))
+			s.file.GivenBytes.Store(int64(s.bytes))
+		} else {
+			s.doc = s.file.NewDoc()
+		}
+	}
+	return s.doc
+}
+
+// decodeCounted decodes the current document of b into v, whose element is rv.
+// What the read counted is held against the bounds on the whole file when it
+// ends, also when a panic from the program's own code ends it.
+func decodeCounted(b *bind.Binder, v any, rv reflect.Value) (err error) {
+	defer func() {
+		// A refusal replaces success and a value that did not fit, which the
+		// program may live with. Whatever else stopped the read is reported, a
+		// limit that a method of the program's own met included.
+		if ferr := b.Flush(); ferr != nil {
+			if e, ok := err.(*bind.Error); err == nil || ok && e.Kind == bind.KindType && !errors.Is(e, ErrLimit) {
+				err = ferr
+			}
+		}
+	}()
+	if ap, isAny := v.(*any); isAny {
+		x, err := b.DecodeAny()
+		if err == nil {
+			*ap = x
+		}
+		return err
+	}
+	return b.Decode(rv.Elem())
 }
 
 var sessionPool = sync.Pool{New: func() any {
@@ -31,8 +120,8 @@ func bindConfig(cfg *config, inputLen int) bind.Config {
 	return bind.Config{
 		KnownFields: cfg.knownFields, MergeKeys: cfg.mergeKeys,
 		MaxDepth: l.MaxDepth, MaxAliasNodes: l.MaxAliasNodes, MaxAliasBytes: l.MaxAliasBytes,
-		AliasRatio: cfg.aliasRatio, ExactNodes: cfg.exactNodes, ExactBytes: cfg.exactBytes, InputBytes: inputLen, MaxScalarBytes: l.MaxScalarBytes, MaxNumberDigits: l.MaxNumberDigits,
-		Dialect: cfg.dialect, Spend: cfg.spend,
+		AliasRatio: int(cfg.aliasRatio), ExactNodes: cfg.exactNodes, ExactBytes: cfg.exactBytes, InputBytes: inputLen, MaxScalarBytes: l.MaxScalarBytes, MaxNumberDigits: l.MaxNumberDigits,
+		Dialect: cfg.dialect, Spend: cfg.spend, PerFile: l.perFile,
 	}
 }
 
@@ -51,6 +140,7 @@ func (s *session) reset(src []byte, cfg *config) {
 }
 
 func (s *session) release() {
+	s.file, s.doc, s.nodes, s.bytes, s.live = nil, nil, 0, 0, false
 	s.b.Release()
 	s.p.Reset(nil, 0)
 }
@@ -193,7 +283,11 @@ func convertError(err error, src []byte, cfg *config, lineBase, offBase int) err
 			}
 			what := e.What
 			if e.Category == bind.TagText {
-				what = tagTextAt(src, e.Offset, lineBase)
+				at := tagTextAt(src, e.Offset, lineBase)
+				if strings.HasPrefix(what, bind.WholeFile) {
+					at = bind.WholeFile + at
+				}
+				what = at
 			}
 			return limitErr(Limit(e.Limit), what, e.Max, e.FullPath())
 		case bind.KindSyntax:

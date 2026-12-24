@@ -38,6 +38,11 @@ const NoBound = -1
 // 50}) tightens the depth of the untrusted preset. Set a field to NoBound, or
 // any negative value, to remove its bound, or pass NoLimits to remove them all.
 //
+// The alias bounds, MaxAliasNodes and MaxAliasBytes, are per document. Those of
+// UntrustedLimits cover all documents of one file or stream together, and so does
+// a copy of them with fields changed, or the same bounds set with Limits after
+// Untrusted. See Untrusted.
+//
 // MaxDepth and MaxNumberDigits also apply when writing (the latter to numbers a
 // MarshalJSON method returns); the other limits apply to reading.
 type LimitSet struct {
@@ -83,6 +88,10 @@ type LimitSet struct {
 	// A patch that goes past the bound fails with a *LimitError and changes
 	// nothing.
 	MaxPatchWorkRatio int
+
+	// perFile makes the alias bounds cover all documents of a file. It travels
+	// with the value, so that a copy of UntrustedLimits keeps it.
+	perFile bool
 }
 
 // DefaultLimits returns the limits that apply when no limit option is given:
@@ -114,6 +123,7 @@ func UntrustedLimits() LimitSet {
 		// The bound Python puts on converting a string to an int.
 		MaxNumberDigits:   4300,
 		MaxPatchWorkRatio: 32,
+		perFile:           true,
 	}
 }
 
@@ -132,10 +142,10 @@ type config struct {
 	exactNodes, exactBytes bool
 	// dialect is set by the compat packages through an internal option.
 	dialect bind.Dialect
-	limits  LimitSet
 	// aliasRatio raises the alias bounds to this multiple of the document's own
 	// size; zero keeps them exactly as given.
-	aliasRatio int
+	aliasRatio int8
+	limits     LimitSet
 	// spend is the alias expansion already paid for by an enclosing decode, so
 	// a nested Node.Decode inside an Unmarshaler hook shares its budget.
 	spend *bind.AliasSpend
@@ -254,12 +264,21 @@ func (c *config) setLimits(l LimitSet) {
 		MaxDocuments:      pick(l.MaxDocuments, cur.MaxDocuments),
 		MaxNumberDigits:   pick(l.MaxNumberDigits, cur.MaxNumberDigits),
 		MaxPatchWorkRatio: pick(l.MaxPatchWorkRatio, cur.MaxPatchWorkRatio),
+		perFile:           cur.perFile || l.perFile,
 	}
 }
 
 // Untrusted selects UntrustedLimits, for input from a source you do not control.
 // It replaces any limits set before it. Options after it can tighten or lift
 // single bounds: Untrusted(), Limits(LimitSet{MaxDepth: 50}).
+//
+// The alias bounds cover the whole file or stream: all documents that a Decoder
+// reads, or that a Document and its Doc views hold. The total is the sum, over
+// the documents, of the most that one read, patch or copy of each has counted,
+// so reading a document again adds nothing. The bound is the larger of the
+// figure in UntrustedLimits and twice what the file has given (what was read,
+// and what the program has written into a Document, but nothing it copied), or
+// exactly the figure you set with Limits.
 func Untrusted() Option {
 	return func(c *config) {
 		c.limits, c.aliasRatio = UntrustedLimits(), 2

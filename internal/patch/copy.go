@@ -34,6 +34,9 @@ type Copy struct {
 	// Produced receives the nodes that writing aliases out made, for the caller
 	// to count against a bound over several values.
 	Produced int
+	// Reserve, when set, is asked for the nodes and bytes of the value before it
+	// is built; its error refuses the value.
+	Reserve func(nodes, bytes int) error
 
 	tags edit.Tags // of Old
 }
@@ -274,5 +277,8 @@ func (c *Copy) charge(n int32, keep func(string, int32) bool) error {
 		work = append(work, aliasNodes(t, anchor)...)
 	}
 	c.Written, c.Produced = bytes, produced
+	if c.Reserve != nil {
+		return c.Reserve(produced, bytes)
+	}
 	return nil
 }

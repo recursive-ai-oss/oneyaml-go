@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 
+	"oneyaml.dev/go/internal/bind"
 	"oneyaml.dev/go/internal/cst"
 	"oneyaml.dev/go/internal/edit"
 	"oneyaml.dev/go/internal/parse"
@@ -24,7 +25,7 @@ var ErrUndefinedAlias = errors.New("oneyaml: alias has no anchor in its document
 // cap inside the patch package, so a self-referencing anchor cannot loop forever.
 func (c *config) aliasBounds(ownNodes, ownBytes int) (nodes, bytes int) {
 	nodes, bytes = c.limits.MaxAliasNodes, c.limits.MaxAliasBytes
-	if r := c.aliasRatio; r > 0 {
+	if r := int(c.aliasRatio); r > 0 {
 		if nodes > 0 && !c.exactNodes && r*ownNodes > nodes {
 			nodes = r * ownNodes
 		}
@@ -33,6 +34,121 @@ func (c *config) aliasBounds(ownNodes, ownBytes int) (nodes, bytes int) {
 		}
 	}
 	return nodes, bytes
+}
+
+// docCount returns the record of document doc in the alias counts of the
+// stream, making the counts on first use. The stream has given what Parse read
+// and, once it is that much larger, what the program wrote into it. Copies that
+// patches and edits make never raise the figures, and a shorter stream takes
+// nothing back. It returns nil for a file of one document, where there is
+// nothing to share. The stream behind the Node of a hook has the record the read
+// that made the Node gave it, if any.
+func (s *docStream) docCount(doc int) *bind.Doc {
+	if !s.parsed {
+		return s.dec.count
+	}
+	if len(s.tree.Docs) < 2 {
+		return nil
+	}
+	f := s.file.Load()
+	if f == nil {
+		f = bind.NewShared(len(s.tree.Docs))
+		f.GivenNodes.Store(int64(s.parsedNodes))
+		f.GivenBytes.Store(int64(s.parsedBytes))
+		s.file.CompareAndSwap(nil, f)
+		f = s.file.Load()
+	}
+	// No more than the stream holds now, so that values written over one another
+	// do not add up.
+	f.Grow(min(len(s.tree.Nodes), addSat(int(s.parsedNodes), int(s.writtenNodes))),
+		min(len(s.src), addSat(int(s.parsedBytes), int(s.writtenBytes))))
+	if doc < 0 || doc >= len(f.Docs) {
+		return nil
+	}
+	return &f.Docs[doc]
+}
+
+// chargeFile holds what one patch or copy of document doc has counted so far,
+// all told, against the bounds cfg puts on the whole file. what names the bytes.
+func (s *docStream) chargeFile(doc int, cfg *config, nodes, n int, what, path string) *LimitError {
+	if !cfg.limits.perFile {
+		return nil
+	}
+	d := s.docCount(doc)
+	if d == nil {
+		return nil
+	}
+	l := bind.FileLimits{Nodes: cfg.limits.MaxAliasNodes, Bytes: cfg.limits.MaxAliasBytes, Ratio: int(cfg.aliasRatio),
+		ExactNodes: cfg.exactNodes, ExactBytes: cfg.exactBytes}
+	field, max := d.Charge(nodes, n, l, int(d.File().GivenNodes.Load()))
+	switch field {
+	case "":
+		return nil
+	case "MaxAliasNodes":
+		what = "alias expansion nodes"
+	}
+	return limitErr(Limit(field), bind.WholeFile+what, max, path)
+}
+
+// ownNode reports whether v is a Node of this stream: writing it copies from the
+// file, so it is not something the program has written.
+func (s *docStream) ownNode(v any) bool {
+	switch x := v.(type) {
+	case Node:
+		return x.s == s
+	case *Node:
+		return x != nil && x.s == s
+	}
+	return false
+}
+
+// wrote adds a value the program has written into the stream to what the
+// limits on the whole file are raised from: its nodes and the text of its
+// scalars and tags.
+func (s *docStream) wrote(v *edit.Value) {
+	var buf [8]*edit.Value
+	nodes, n := int(s.writtenNodes), int(s.writtenBytes)
+	for stack := append(buf[:0], v); len(stack) > 0; {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		nodes = addSat(nodes, 1)
+		n = addSat(n, len(x.Text)+len(x.Tag))
+		for i := range x.Items {
+			stack = append(stack, &x.Items[i])
+		}
+	}
+	s.writtenNodes, s.writtenBytes = int32(min(nodes, math.MaxInt32)), int32(min(n, math.MaxInt32))
+}
+
+// countState is what the limits on the whole file had recorded before a patch of
+// one document, to go back to when the patch is refused.
+type countState struct {
+	at                         bind.DocState
+	writtenNodes, writtenBytes int32
+}
+
+func (s *docStream) saveCount(doc int) countState {
+	st := countState{at: bind.DocState{GivenNodes: int64(s.parsedNodes), GivenBytes: int64(s.parsedBytes)},
+		writtenNodes: s.writtenNodes, writtenBytes: s.writtenBytes}
+	if f := s.file.Load(); f != nil && doc >= 0 && doc < len(f.Docs) {
+		st.at = f.Docs[doc].State()
+	}
+	return st
+}
+
+func (s *docStream) restoreCount(doc int, st countState) {
+	s.writtenNodes, s.writtenBytes = st.writtenNodes, st.writtenBytes
+	if f := s.file.Load(); f != nil && doc >= 0 && doc < len(f.Docs) {
+		f.Docs[doc].Restore(st.at)
+	}
+}
+
+// tagTextBound names the bound on written-out tags under c.
+func (c *config) tagTextBound(what string) string {
+	if c.limits.perFile {
+		return bind.WholeFile + what
+	}
+	return what
 }
 
 // checkTagText holds the written-out tags of a whole text to the alias byte
@@ -49,10 +165,10 @@ func (c *config) checkTagText(tagText int, t *cst.Tree, src []byte, maxDepth int
 	for {
 		ev, err := p.Next()
 		if err != nil {
-			return limitErr(LimitMaxAliasBytes, tagTextWhat, max, "")
+			return limitErr(LimitMaxAliasBytes, c.tagTextBound(tagTextWhat), max, "")
 		}
 		if n := p.TagLen(ev.TagStart, ev.TagEnd, 0); n > max-sum {
-			return limitErr(LimitMaxAliasBytes, tagTextAt(src, ev.TagStart, 0), max, "")
+			return limitErr(LimitMaxAliasBytes, c.tagTextBound(tagTextAt(src, ev.TagStart, 0)), max, "")
 		} else {
 			sum += n
 		}
@@ -86,7 +202,7 @@ func (s *docStream) checkAddedTags(doc int, ptr string, v *edit.Value) *LimitErr
 		}
 	}
 	if add > 0 && add > max-s.tagText {
-		return limitErr(LimitMaxAliasBytes, tagTextWhat, max, ptr)
+		return limitErr(LimitMaxAliasBytes, s.cfg.tagTextBound(tagTextWhat), max, ptr)
 	}
 	s.tagText += add
 	return nil

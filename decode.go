@@ -74,18 +74,14 @@ func (d *Decoder) Decode(v any) error {
 			}
 			if ok {
 				d.hooks = d.s.b.Hooks()
+				d.s.begin()
 				d.docs++
 				if max := d.cfg.limits.MaxDocuments; max > 0 && d.docs > max {
 					return d.fail(limitErr(LimitMaxDocuments, "documents per stream", max, ""), false)
 				}
-				var err error
-				if ap, isAny := v.(*any); isAny {
-					var x any
-					if x, err = d.s.b.DecodeAny(); err == nil {
-						*ap = x
-					}
-				} else {
-					err = d.s.b.Decode(rv.Elem())
+				err = decodeCounted(d.s.b, v, rv)
+				if d.cfg.limits.perFile {
+					d.s.next()
 				}
 				if err == nil && d.cfg.dialect != bind.DialectCore {
 					if cerr := collectedErr(d.s.b, d.seg, d.lineOff-countLines(d.seg)); cerr != nil {
@@ -112,6 +108,9 @@ func (d *Decoder) Decode(v any) error {
 		}
 		d.seg = seg
 		d.s.reset(seg, &d.cfg)
+		if d.cfg.limits.perFile {
+			d.s.give(d.byteOff)
+		}
 		d.segOpn = true
 	}
 }

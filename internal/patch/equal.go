@@ -27,8 +27,8 @@ const hardCap = 1 << 24
 //
 // Text reached through an alias is brought in again, so its cost is added to
 // *spent before it is read, and going past maxBytes (0: no bound) is a
-// BudgetError.
-func Equal(c *edit.Ctx, n int32, v *edit.Value, maxNodes, maxBytes int, spent *int) (bool, error) {
+// BudgetError. The nodes visited below aliases are added to *below.
+func Equal(c *edit.Ctx, n int32, v *edit.Value, maxNodes, maxBytes int, spent, below *int) (bool, error) {
 	if maxNodes <= 0 {
 		maxNodes = hardCap
 	}
@@ -50,6 +50,7 @@ func Equal(c *edit.Ctx, n int32, v *edit.Value, maxNodes, maxBytes int, spent *i
 	}
 	work := []pair{{n, v, false}}
 	visited := 0
+	defer func() { *below += visited }()
 	for len(work) > 0 {
 		p := work[len(work)-1]
 		work = work[:len(work)-1]

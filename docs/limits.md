@@ -18,8 +18,8 @@ Options apply in order, so `Untrusted(), Limits(LimitSet{MaxDepth: 50})` keeps e
 fmt.Printf("%+v\n", oneyaml.DefaultLimits())
 fmt.Printf("%+v\n", oneyaml.UntrustedLimits())
 // Output:
-// {MaxDepth:10000 MaxAliasNodes:1000000 MaxAliasBytes:67108864 MaxInputBytes:0 MaxScalarBytes:0 MaxDocuments:0 MaxNumberDigits:100000 MaxPatchWorkRatio:256}
-// {MaxDepth:1000 MaxAliasNodes:100000 MaxAliasBytes:8388608 MaxInputBytes:67108864 MaxScalarBytes:16777216 MaxDocuments:10000 MaxNumberDigits:4300 MaxPatchWorkRatio:32}
+// {MaxDepth:10000 MaxAliasNodes:1000000 MaxAliasBytes:67108864 MaxInputBytes:0 MaxScalarBytes:0 MaxDocuments:0 MaxNumberDigits:100000 MaxPatchWorkRatio:256 perFile:false}
+// {MaxDepth:1000 MaxAliasNodes:100000 MaxAliasBytes:8388608 MaxInputBytes:67108864 MaxScalarBytes:16777216 MaxDocuments:10000 MaxNumberDigits:4300 MaxPatchWorkRatio:32 perFile:true}
 ```
 
 ## Untrusted input
@@ -56,6 +56,20 @@ if errors.As(err, &le) {
 
 An alias bound left at its default grows with the document: it is never less than ten times the document's own nodes or bytes (two times with `Untrusted()`), so a large document that reuses its anchors is not refused. A bound you set applies exactly.
 
+### Per document, or for the whole file
+
+Under the default limits each document has the alias bounds, `MaxAliasNodes` and `MaxAliasBytes`, to itself. One thing is counted for the whole file under any limits: the written-out `%TAG` tags that `Parse` checks.
+
+The alias bounds of `Untrusted()` cover all documents of one file or stream together: what each of them expands adds up in one count, for nodes and for bytes, and the written-out tags of `%TAG` handles are part of the bytes. A copy of `UntrustedLimits()` with a field changed keeps this, and so do bounds set with `Limits` after `Untrusted()`. Bounds built from `DefaultLimits()`, or set with `Limits` without `Untrusted()`, stay per document.
+
+- **The figure.** It is the larger of the bound of `UntrustedLimits()` and twice the nodes, or bytes, that the file has given: what a `Decoder` has read so far, or what `Parse` was given. To the latter comes what your program writes into the `Document` (values you set or add, and the values of patches), as far as the document has grown by it. What edits and patches copy from the file never raises the figure, aliases written out and indentation included, and an edit that shortens the document does not lower it. A bound you set with `Limits` applies exactly as given to the whole file. Each document is also still held to the figure it would have on its own, which follows its present size.
+- **A higher bound for one read.** It lets that read count more, and what it counts stays in the total for later reads under the lower bound. If a file needs more, give the bound to `Parse` or `NewDecoder`.
+- **What adds up.** The total is the sum, over the documents of the file, of the most that one single read, patch or copy of each document has counted. Reading or patching a document again adds nothing unless it counts more than any before it, so a program that reads a document part by part, one `Get` or `Node.Decode` at a time, adds only the largest of those parts. The documents are those a `Decoder` reads, with the Nodes your hooks keep from them, or those a `Document` and its `Doc` views hold. A patch `copy` counts the nodes it copies as well as their text. A patch that is refused leaves nothing counted; a read that is refused may leave what it had counted.
+- **When it is checked.** A read adds to the total every 64 nodes or 4 KiB that aliases bring in, and when it ends, so it can go less than that far past the bound on the file before it is refused. The bounds of one document are checked at every alias.
+- **One document.** `Unmarshal` reads one document, and a `Document` that holds one has nothing to share.
+- **Nodes kept from a `Decoder`.** Their shared count is that of the `Decoder`. Nodes kept from one opened without `Untrusted()` have none, also when you decode them with `Untrusted()`: give the option to `NewDecoder`.
+- **The error** is a `*LimitError` whose `What` starts with `whole-file`. Raise `MaxAliasNodes` or `MaxAliasBytes`, as `Limit` and `Option` say: `Untrusted(), Limits(LimitSet{MaxAliasNodes: 1_000_000})`.
+
 `MaxAliasBytes` bounds the text that aliases, tags and patches add to what is in the document. It is counted before the text is made:
 
 - **An alias brings a node in again.** Every node reached through an alias counts its value, its anchor name and its tag: the longer of the tag as written and its written-out length, if that is more than 32 bytes. It is counted when reading, when an edit or patch copies or writes aliases out, in a patch `test`, and in both compat packages. JSON made from such a value (by `compat/k8syaml`, or for an `UnmarshalJSON` method) counts as it is escaped. An `UnmarshalYAML` method given a node through an alias also counts the node's source text and comments.
@@ -69,7 +83,12 @@ Two things are not counted:
 - `Node.Target` (and in `compat/yamlv3` the `Alias` field of a `Node`) hands your program the node an alias names, and calls such as `Value`, `Anchor`, `TagAsWritten` and `ExplicitTag` cannot return an error. Following aliases yourself can repeat text without limit: one call returns at most one node's text, so count what you keep when the input is not yours.
 - Indentation of deeply nested data that your program writes itself, with `Marshal`, `Set` or `compat/k8syaml`'s `JSONToYAML`, can make the output much longer than what you gave.
 
-A bound that is hit is a `*LimitError`, inside an `*EditError` for an edit or patch. `Limit` names the field (`LimitMaxDepth`), `Max` holds the bound, `Option` names the option that raises it, and `Path` points to the value where it was hit, when there is one. `errors.Is` matches `ErrLimit` and a sentinel for each limit:
+- **Memory held by a `Document`.** It keeps the text and an index of it, an order of magnitude more than the text for dense input. Set `MaxInputBytes` for outside input.
+- **Documents of 2 GiB or more**, which `Parse` refuses and no option allows.
+- **`Marshal` output.** A value shared in several places is written once per place, as `encoding/json` does, so the output can be far larger than the value in memory.
+- **All the documents of a file, under the default limits.** The alias bounds start again with each document, so a program that keeps what it read from every document can hold up to those bounds once for each. `Untrusted()` bounds them together ([above](#per-document-or-for-the-whole-file)).
+- **The compat packages.** `compat/yamlv3` and `compat/k8syaml` always run with the default limits, so their alias bounds are per document, and no option changes that. For input from outside, read with the `oneyaml` package and `Untrusted()`.
+- **Your own hooks.** A hook's `Node.Decode` shares the caller's bounds and can only tighten them, but the code you write in a hook is not limited.
 
 <!-- example: ExampleLimitError -->
 ```go
@@ -177,9 +196,18 @@ Here `yaml` is `oneyaml.dev/go/compat/k8syaml`.
 
 ## What limits do not cover
 
+<<<<<<< ours
 - **Memory held by a `Document`.** It keeps the text and an index of it, an order of magnitude more than the text for dense input. Set `MaxInputBytes` for outside input.
 - **Documents of 2 GiB or more**, which `Parse` refuses and no option allows.
 - **`Marshal` output.** A value shared in several places is written once per place, as `encoding/json` does, so the output can be far larger than the value in memory.
 - **Your own hooks.** A hook's `Node.Decode` shares the caller's bounds and can only tighten them, but the code you write in a hook is not limited.
+=======
+- **Memory held by a `Document`.** A `Document` keeps the text and an index of it. For ordinary files that is a few times the text; for dense input, such as long lists of tiny scalars, it is an order of magnitude more. Without `MaxInputBytes` nothing caps it, so set it (or use `Untrusted()`) for outside input.
+- **Documents of 2 GiB or more.** A `Document` addresses its text with 32-bit offsets, so `Parse` refuses input of 2 GiB or more, and an edit or patch that would grow the text past that is refused. Both report `LimitMaxInputBytes` with an empty `Option`, because no option lifts this bound. Keep documents far below that.
+- **`Marshal` output.** `Marshal` writes a value that is shared in several places once per place, as `encoding/json` does, so the output can be far larger than the value in memory. A value that contains itself is an error. When writing, `MaxDepth` bounds nesting and `MaxNumberDigits` bounds the numbers a `MarshalJSON` method returns; no other limit applies.
+- **All the documents of a file, under the default limits.** The alias bounds start again with each document, so a program that keeps what it read from every document of a file or stream can hold up to those bounds once for each of them. `Untrusted()` bounds them together ([above](#per-document-or-for-the-whole-file)).
+- **The compat packages.** `compat/yamlv3` and `compat/k8syaml` always run with the default limits and have no `Untrusted()` mode or other option to change them. Their alias bounds are therefore per document. For input from outside, read with the `oneyaml` package and `Untrusted()`.
+- **Your own hooks.** An `Unmarshaler` that calls `Node.Decode`, or a func-style `UnmarshalYAML` that calls the function it is given, shares the alias budget of the call that invoked it and keeps its options, such as `KnownFields()` or a bound given to a `Document` read. Options a hook passes to `Node.Decode` can only tighten those bounds: for each one the stricter of the caller's and the hook's applies, so `NoLimits()` inside a hook does not lift them. The code you write in a hook, including `UnmarshalText` and `UnmarshalJSON`, is not limited.
+>>>>>>> theirs
 
 [SECURITY.md](../SECURITY.md) has the safety promises and how to report a problem.

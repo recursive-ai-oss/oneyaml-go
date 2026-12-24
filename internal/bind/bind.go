@@ -85,6 +85,29 @@ type Config struct {
 	// binder is nested in: a type that reads its own node may start another
 	// binder, and the budget must not start again with each one.
 	Spend *AliasSpend
+
+	// PerFile makes the alias bounds cover all documents of a file. What this
+	// call counts is recorded in File, the part of the document it reads, or in
+	// what Owner gives when File is nil; with neither the call is all there is to
+	// count and needs no record.
+	PerFile bool
+	File    *Doc
+	Owner   FileOwner
+	// Counting says that the documents this binder reads are what the file
+	// gives, after the nodes of the documents before (see Count).
+	Counting bool
+	// FileBounds, when set, bounds the file in place of the bounds above, which
+	// then hold for this call alone: a hook may tighten its own decode, and what
+	// it asks for does not apply to the documents read before.
+	FileBounds *FileLimits
+}
+
+// FileLimits are the bounds on the file under this configuration.
+func (c *Config) FileLimits() FileLimits {
+	if c.FileBounds != nil {
+		return *c.FileBounds
+	}
+	return FileLimits{c.MaxAliasNodes, c.MaxAliasBytes, c.AliasRatio, c.ExactNodes, c.ExactBytes}
 }
 
 // AliasSpend counts alias expansion across the binders of one top-level call.
@@ -482,6 +505,11 @@ type Binder struct {
 	// the first hook runs and dropped with the document. The budget of a call must
 	// not live in this binder, which is pooled and reused by later calls.
 	spendp *AliasSpend
+	// priorNodes is the nodes of the documents before this one, while Counting.
+	priorNodes int
+	// fileNodes and fileBytes are the counts of the call at which they are next
+	// held against the bounds on the whole file.
+	fileNodes, fileBytes int
 	// hookCache is the Cache of the NodeRefs handed out in this document.
 	hookCache any
 	// jsonBuf is scratch for the JSON text handed to a json.Unmarshaler.
@@ -537,6 +565,83 @@ func (b *Binder) Reset(in Input, cfg Config) {
 	b.resetDoc()
 }
 
+// Count makes the documents read from here part of the file owner: they come
+// after prior nodes of earlier documents.
+func (b *Binder) Count(owner FileOwner, prior int) {
+	b.cfg.File, b.cfg.Owner, b.cfg.Counting, b.priorNodes = nil, owner, true, prior
+	b.fileNodes, b.fileBytes = 0, 0
+}
+
+// OwnNodes is the number of nodes the current document has held so far.
+func (b *Binder) OwnNodes() int { return b.own }
+
+// fileDoc returns the record of the document being read in the counts of its
+// file, or nil when this call is all there is to count.
+func (b *Binder) fileDoc() *Doc {
+	if b.cfg.File == nil && b.cfg.Owner != nil {
+		b.cfg.File = b.cfg.Owner.DocCount()
+	}
+	return b.cfg.File
+}
+
+// The bounds on the whole file are shared, and taking them costs a lock, so a
+// call holds its counts against them only every so many nodes or bytes, and once
+// more when it ends (see Flush). Each document's own bounds are checked at every
+// charge. A read can therefore go past the bound on the file by less than one
+// block before it is refused.
+const (
+	fileBlockNodes = 64
+	fileBlockBytes = 4 << 10
+)
+
+// fileDue reports whether the counts of the call have reached a block's end.
+func (b *Binder) fileDue(sp *AliasSpend) bool {
+	return b.cfg.PerFile && (sp.Nodes >= b.fileNodes || sp.Bytes >= b.fileBytes)
+}
+
+// chargeFile holds what this call has counted so far against the bounds on the
+// whole file. what names the bytes in the error.
+func (b *Binder) chargeFile(off int, what string) error {
+	d := b.fileDoc()
+	if d == nil {
+		// There is no file to count for; do not ask again.
+		b.fileNodes, b.fileBytes = math.MaxInt, math.MaxInt
+		return nil
+	}
+	var given int
+	if b.cfg.Counting {
+		given = b.priorNodes + b.own
+	} else {
+		given = int(d.File().GivenNodes.Load())
+	}
+	sp := b.spender()
+	field, max := d.Read(sp.Nodes, sp.Bytes, b.cfg.FileLimits(), given)
+	switch field {
+	case "":
+		b.fileNodes = sp.Nodes + min(fileBlockNodes, math.MaxInt-sp.Nodes)
+		b.fileBytes = sp.Bytes + min(fileBlockBytes, math.MaxInt-sp.Bytes)
+		return nil
+	case "MaxAliasNodes":
+		what = "alias expansion nodes"
+	}
+	return b.limit(field, WholeFile+what, max, off)
+}
+
+// Flush holds what the call has counted since the last block against the bounds
+// on the whole file. Call it when a read ends, however it ends.
+func (b *Binder) Flush() error {
+	if !b.cfg.PerFile {
+		return nil
+	}
+	if sp := b.spender(); sp.Nodes == 0 && sp.Bytes == 0 {
+		return nil
+	}
+	return b.chargeFile(b.docStart.Start, aliasBytes)
+}
+
+// WholeFile starts the name of a bound that covers all documents of a file.
+const WholeFile = "whole-file "
+
 // Hooks returns how many nodes have been handed to node hooks. A caller that
 // reuses the source bytes compares it before and after a decode: a hook may have
 // kept a node that points into them.
@@ -545,6 +650,7 @@ func (b *Binder) Hooks() int { return b.hooks }
 // Release drops the input so a pooled Binder does not keep the source alive.
 func (b *Binder) Release() {
 	b.in, b.src = nil, nil
+	b.cfg.File, b.cfg.Owner, b.cfg.FileBounds = nil, nil, nil
 	clear(b.vals[:cap(b.vals)])
 	b.vals = b.vals[:0]
 	clear(b.pairs[:cap(b.pairs)])
@@ -584,6 +690,7 @@ func (b *Binder) resetDoc() {
 	b.own = 0
 	b.hookCache = nil
 	b.spend = AliasSpend{}
+	b.fileNodes, b.fileBytes = 0, 0
 	b.spendp = nil
 	b.tdepth = 0
 	b.terrs, b.rootSeen = b.terrs[:0], false
@@ -784,13 +891,21 @@ func (b *Binder) chargeTag(start, end int) error {
 	}
 	sp := b.spender()
 	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
+	if b.fileDue(sp) {
+		if err := b.chargeFile(start, tagBytes); err != nil {
+			err.(*Error).Category = TagText
+			return err
+		}
+	}
 	if max := b.maxAliasBytes(); max > 0 && sp.Bytes > max {
-		err := b.limit("MaxAliasBytes", "written-out tag bytes", max, start)
+		err := b.limit("MaxAliasBytes", tagBytes, max, start)
 		err.(*Error).Category = TagText
 		return err
 	}
 	return nil
 }
+
+const tagBytes = "written-out tag bytes"
 
 // TagText is the Category of the limit error for a tag that went over the alias
 // byte bound; its Offset is that of the tag.
@@ -801,6 +916,13 @@ func (b *Binder) charge(n, off int) error {
 	sp := b.spender()
 	sp.Nodes++
 	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
+	// The file first: for a single document both bounds are the same, and the
+	// error should say that the bound covers the file.
+	if b.fileDue(sp) {
+		if err := b.chargeFile(off, aliasBytes); err != nil {
+			return err
+		}
+	}
 	own := b.own
 	if b.cfg.Spend != nil {
 		own = sp.Own
@@ -820,12 +942,19 @@ func (b *Binder) charge(n, off int) error {
 func (b *Binder) chargeBytes(n, off int) error {
 	sp := b.spender()
 	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
+	if b.fileDue(sp) {
+		if err := b.chargeFile(off, aliasBytes); err != nil {
+			return err
+		}
+	}
 	return b.overBytes(off)
 }
 
+const aliasBytes = "alias expansion bytes"
+
 func (b *Binder) overBytes(off int) error {
 	if max := b.maxAliasBytes(); max > 0 && b.spender().Bytes > max {
-		return b.limit("MaxAliasBytes", "alias expansion bytes", max, off)
+		return b.limit("MaxAliasBytes", aliasBytes, max, off)
 	}
 	return nil
 }
@@ -1148,6 +1277,14 @@ func (b *Binder) nestedConfig() Config {
 			b.spendp = &sp
 		}
 		cfg.Spend = b.spendp
+	}
+	if cfg.PerFile {
+		// What the hook keeps or decodes belongs to the same file, which by now
+		// has given this document's nodes too.
+		if d := b.fileDoc(); d != nil && cfg.Counting {
+			d.File().GivenNodes.Store(int64(b.priorNodes + b.own))
+		}
+		cfg.File, cfg.Owner, cfg.Counting = b.cfg.File, nil, false
 	}
 	return cfg
 }
