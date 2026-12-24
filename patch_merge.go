@@ -69,7 +69,14 @@ type mergeFrame struct {
 	i     int
 }
 
-func (s *docStream) mergePatch(doc int, v *edit.Value, patchLen int) error {
+func (s *docStream) mergePatch(doc int, v *edit.Value, patchLen int) (failed error) {
+	// A patch that is refused leaves nothing counted.
+	before := s.saveCount(doc)
+	defer func() {
+		if failed != nil {
+			s.restoreCount(doc, before)
+		}
+	}()
 	defer s.beginBatch()()
 	fail := func(toks []string, kind error) error {
 		return &EditError{Op: "merge-patch", Pointer: pointer.Join(toks), Kind: kind}
@@ -94,14 +101,17 @@ func (s *docStream) mergePatch(doc int, v *edit.Value, patchLen int) error {
 }
 
 func (s *docStream) merge(doc int, v *edit.Value, fail func([]string, error) error, work *patchWork) error {
+	var budget patchBudget
+	s.initBudget(&budget)
 	set := func(toks []string, val edit.Value) error {
 		ptr := pointer.Join(toks)
 		if err := work.check(ptr); err != nil {
 			return fail(toks, err)
 		}
-		if err := s.edit(doc, opSet, ptr, &val); err != nil {
+		if err := s.write(&budget, doc, opSet, ptr, &val); err != nil {
 			return unwrapMerge(ptr, err)
 		}
+		s.wrote(&val)
 		return nil
 	}
 	if v.Kind != edit.Map {

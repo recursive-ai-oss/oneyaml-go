@@ -9,6 +9,7 @@ package parse
 
 import (
 	"io"
+	"math"
 	"strconv"
 
 	"oneyaml.dev/go/internal/scan"
@@ -139,6 +140,10 @@ type Parser struct {
 	state  state
 	states []state
 	tags   []tagDirective
+	// byHandle indexes tags when there are many, and compared counts the handles
+	// looked at, for the work guard.
+	byHandle map[string]int
+	compared int
 
 	started      bool // a document has been seen
 	explicitEnd  bool // the previous document ended with "..."
@@ -146,6 +151,9 @@ type Parser struct {
 	version      [2]int
 	sawDirective bool
 	markerEnd    int // end offset of the last "..." marker
+	written      int // see Written
+	// The last prefix looked up; see lookupPrefix.
+	hitAt, hitPS, hitPE int
 }
 
 // New returns a Parser for src. maxDepth bounds the nesting of block and flow
@@ -166,6 +174,9 @@ func (p *Parser) Reset(src []byte, maxDepth int) {
 	p.tags = p.tags[:0]
 	p.started, p.explicitEnd, p.sawDirective = false, false, false
 	p.err = nil
+	p.written = 0
+	p.compared, p.byHandle = 0, nil
+	p.hitAt = 0
 }
 
 // Source returns the slice being parsed.
@@ -773,6 +784,9 @@ func (p *Parser) node(block, indentless bool) (Event, bool, error) {
 	if pr.te > pr.ts {
 		if err := p.checkTag(pr.ts, pr.te); err != nil {
 			return Event{}, false, err
+		}
+		if len(p.tags) != 0 {
+			p.written += min(p.declaredLen(pr.ts, pr.te), math.MaxInt-p.written)
 		}
 	}
 	ev := Event{AnchorStart: pr.as, AnchorEnd: pr.ae, TagStart: pr.ts, TagEnd: pr.te, Start: t.Start, End: t.End}

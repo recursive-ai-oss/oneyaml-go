@@ -161,6 +161,7 @@ func (c *Ctx) insideScalarAll(at int, skip int32) bool {
 // the position when it has one.
 func CheckPatchTree(t *cst.Tree, src []byte) error {
 	var buf []byte
+	var tags Tags
 	for i := 1; i < len(t.Nodes); i++ {
 		nd := &t.Nodes[i]
 		if nd.Kind == cst.Scalar {
@@ -173,7 +174,10 @@ func CheckPatchTree(t *cst.Tree, src []byte) error {
 		if p := t.PropOf(int32(i)); p != nil && p.HasTag() {
 			// The non-specific tag "!" only makes a plain scalar a string, so it is
 			// not a tag outside the core schema.
-			if c := CanonTag(t, src, int32(i)); c != "!" && !strings.HasPrefix(c, "!!") {
+			if a, b := tags.resolve(t, src, int32(i)); !is2(a, b, "!") {
+				if _, _, core := secondary(a, b); core {
+					continue
+				}
 				return scan.NewError(src, int(p.TagStart), scan.Syntax, "a patch may not use a tag outside the core schema: "+string(src[p.TagStart:p.TagEnd]))
 			}
 		}

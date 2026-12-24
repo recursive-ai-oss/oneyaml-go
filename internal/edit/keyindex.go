@@ -22,12 +22,17 @@ const keyIndexBuildAfter = 2
 // one version of the tree, named by Gen; the owner of the stream sets Gen when it
 // hands the cache to a context.
 type Cache struct {
-	Gen     uint32
-	Anchors *AnchorIndex
+	Gen uint32
+	// MergeText counts the bytes of keys that merge searches have had to decode,
+	// which a patch counts against its bound.
+	MergeText int32
+	Anchors   *AnchorIndex
 	// Keys is made when a large mapping is scanned a second time in a row.
 	Keys *KeyIndex
 	// pend is the large mapping scanned last while there was no Keys.
 	pend int32
+	// merging marks a search of merge sources; see MergeText.
+	merging bool
 }
 
 // KeyIndex maps the keys of large mappings to their nodes, so that the lookup of
@@ -343,6 +348,7 @@ func (c *Ctx) keyBytes(k int32) (text []byte, ok bool) {
 			return in, true
 		}
 	}
+	c.decodedKey(len(raw))
 	c.scratch = DecodeScalar(c.scratch[:0], c.T, c.Src, k)
 	return c.scratch, true
 }

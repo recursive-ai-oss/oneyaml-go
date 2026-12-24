@@ -261,8 +261,9 @@ const (
 	LimitMaxDepth Limit = "MaxDepth"
 	// LimitMaxAliasNodes is the nodes that alias expansion may produce.
 	LimitMaxAliasNodes Limit = "MaxAliasNodes"
-	// LimitMaxAliasBytes is the scalar bytes that alias expansion may produce.
-	// A patch that copies more than this much text also reports it.
+	// LimitMaxAliasBytes is the scalar and long-tag bytes that alias expansion may
+	// produce, with the written-out tags of %TAG handles. A patch that copies
+	// more than this much text also reports it.
 	LimitMaxAliasBytes Limit = "MaxAliasBytes"
 	// LimitMaxInputBytes is the largest input accepted. A patch that is too long,
 	// and an edit or patch that would make the document too large, also report

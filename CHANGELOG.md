@@ -4,6 +4,42 @@ All notable changes are listed here, newest first. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-24
+
+Fixes for values that were lost or wrong in types with their own `UnmarshalYAML`, and a security fix. Upgrade if you use such types, or if your program reads YAML from a source you do not control. Every earlier version is affected.
+
+### Fixed
+
+- Reading part of a `Document` could take an anchor from an earlier document of the stream. This affects `Document.Get` with a pointer below the root, `Node.Decode` (also from an `UnmarshalYAML` method, and the function a func-style one is given) and writing a `Node` with `Marshal` or an `Encoder`, when the part holds an alias whose name its own document does not define and an earlier document does. The read returned the value from the other document with no error, or panicked if that anchored node had a tag, also with `Untrusted()`. It is now the same undefined-alias error that decoding the whole document returns. Every version from 0.1.0 is affected.
+- `compat/yamlv3` lost strings, in every version before 1.0.1. When a type with an `UnmarshalYAML(*yaml.Node)` method was inside another such type, or was read by `Node.Decode` from a node your program held, its quoted and block values arrived as `""`, without an error. The method also saw wrong `Line`, `Column`, `Style` and `Anchor` on its node. If you use `compat/yamlv3` this way, upgrade and check data you have read with an earlier version: data that was loaded and saved again may already lack those values.
+- An `UnmarshalYAML` method, in the main package and in `compat/yamlv3`, could read the wrong value for an alias, without an error, in every version before 1.0.1. It happened when the value given to the method uses an anchor from outside it, defines the same name again, and then uses that one too: in `base: &x one` and `cfg: {a: *x , b: &x two, c: *x }`, a method for `cfg` read `a` as `two`. Each alias now gets the last definition written before it. Documents that use every anchor name once were read correctly.
+- The written-out length of tags is now bounded. A document can declare a long tag prefix once with `%TAG` and use it in many short tags. No limit counted the text those tags stand for, so it grew with the square of the input size, also under `Untrusted()`. A 250 KB file could make a program use about 1 GB of memory. Affected were:
+  - `compat/yamlv3`: `Unmarshal` and `Decode` into a `Node`;
+  - `Parse`, when the program keeps the result of `ExplicitTag()` for many nodes;
+  - reads into types with an `UnmarshalYAML` method that receives a node;
+  - edits and patches that write aliased nodes with such tags out in full.
+- Aliases could also repeat long text without being counted: tags and anchor names on several routes, quoted values decoded from a `compat/yamlv3` node, comments and source text of nodes given to `UnmarshalYAML`, anchored values that an `UnmarshalYAML` method's node refers to, long lists of aliases and anchors inside one another, patch `test`, and merge keys and escaped JSON in `compat/k8syaml`. These now count.
+- An `UnmarshalYAML` method given a node with aliases cost memory in proportion to everything they lead to, also when it decoded nothing. The anchors are now looked up when it decodes.
+- A type in `compat/yamlv3` whose `UnmarshalYAML` decodes its own children copied the text below it at every level: 1 MB of deeply nested input could use gigabytes. The methods are now given the nodes there are.
+- A patch could write a value with many lines at a deeply nested or widely indented place and make a document thousands of times the size of the two.
+- `compat/yamlv3` took time that grew with the square of a line's length to read a long line of a file with comments.
+- Reading many `%TAG` directives, or many tags under them, no longer takes time that grows with their product.
+
+### Changed
+
+- These now count against `MaxAliasBytes`, and a read, edit or patch that goes over the bound is refused with a `*LimitError`:
+  - in a document that declares `%TAG`, every tag that uses a declared handle, at its written-out length;
+  - for every node reached through an alias, its value, its anchor name and its tag (if longer than 32 bytes, at the longer of its written-out length and its length as written), and, for an `UnmarshalYAML` method given such a node, its source text and comments;
+  - the tags a patch copies, the indentation a patch or merge patch adds, and the keys a patch reads again through merge keys;
+  - tags an edit writes under a prefix the document declares, together with those already in the document. The tags of a value the edit replaces still count, so close to the bound an edit can be refused although its result would fit.
+- The nodes a patch writes out from aliases count against `MaxAliasNodes` over all its operations, not each on its own.
+- Anchor names count however short they are, so a bound you set yourself to just fit a document with aliases may need a little more.
+- A method that decodes a value holding aliases counts what they name, also when it was not counted before. Many such calls on large anchored values can now be refused.
+- In `compat/yamlv3`, `Node.Decode` hands the `UnmarshalYAML` method of a child the existing node, as yaml.v3 does, so what the method changes is seen by later reads. One case differs from yaml.v3: for a node your program holds itself, the first method called is given a copy of that node and of everything below it. What it changes on the node it is given (its fields, and which nodes its `Content` holds) is written back when it returns. What it changes further down, inside the nodes of the copy, is seen for the rest of the call and then dropped; yaml.v3 keeps it. Decoding a `Node` into a `Node` copies it as it is, without a document node around it. A broken part of a node that a method is given and does not decode (a nil entry in `Content`, say) is no longer reported.
+- A large file with very many long tags that loaded before can now be refused. With `Untrusted()` and 95-byte prefixes, that starts at about 72,000 tags, in a file of about 3.3 MB; the default bound is eight times higher. If you need to read such a file, raise `MaxAliasBytes` with `Limits`. See [Limits](docs/limits.md).
+- With `Untrusted()`, `MaxAliasNodes` and `MaxAliasBytes` now cover all documents of one file or stream together. For example, 101 documents that each use a block of 100 nodes ten times are refused (1,010 aliases, over 100,000 nodes); repeated text adds up the same way against 8 MiB. Reading a document again adds nothing. What a patch copies counts, nodes and text, but does not raise the bound. To read such a file, raise the bound the error names: `Untrusted(), Limits(LimitSet{MaxAliasNodes: 1_000_000})`, or `MaxAliasBytes`. The default limits and the compat packages are unchanged. See [Limits](docs/limits.md#per-document-or-for-the-whole-file).
+- `LimitSet` has an unexported field for this: a literal without field names no longer compiles, `%+v` shows `perFile`, and `UntrustedLimits()` no longer equals a literal with the same figures.
+
 ## [1.0.0] - 2026-10-16
 
 The first stable release. From 1.0.0 the API is stable under the promise in [Stability](README.md#stability).
@@ -157,7 +193,8 @@ The first release. It has no benchmark results; those come in a later update.
 - Conformance: the tests that run the [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit) cases run in CI against a pinned kit revision. See [Conformance](docs/conformance.md).
 - Documentation: [Editing](docs/editing.md), [Patches](docs/patches.md), [Limits](docs/limits.md), [Conformance](docs/conformance.md), [Comparison](docs/comparison.md) and the two migration guides.
 
-[Unreleased]: https://github.com/recursive-ai-oss/oneyaml-go/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/recursive-ai-oss/oneyaml-go/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/recursive-ai-oss/oneyaml-go/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/recursive-ai-oss/oneyaml-go/compare/v0.3.0...v1.0.0
 [0.3.0]: https://github.com/recursive-ai-oss/oneyaml-go/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/recursive-ai-oss/oneyaml-go/compare/v0.1.1...v0.2.0

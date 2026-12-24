@@ -44,6 +44,8 @@ func (r *replaySource) AppendScalar(dst []byte, ev *parse.Event) ([]byte, error)
 func (r *replaySource) AppendTag(dst []byte, ev *parse.Event) ([]byte, error) {
 	return r.p.AppendTag(dst, ev)
 }
+func (r *replaySource) TagLen(s, e, n int) int   { return r.p.TagLen(s, e, n) }
+func (r *replaySource) Cost(ev *parse.Event) int { return r.p.Cost(ev) }
 
 type endErr struct{}
 

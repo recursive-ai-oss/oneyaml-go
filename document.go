@@ -6,8 +6,10 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"sync/atomic"
 	"unicode/utf8"
 
+	"oneyaml.dev/go/internal/bind"
 	"oneyaml.dev/go/internal/cst"
 	"oneyaml.dev/go/internal/edit"
 	"oneyaml.dev/go/internal/emit"
@@ -66,9 +68,12 @@ type docStream struct {
 	// operation. A buffer a snapshot refers to is never owned, and Bytes is never
 	// reachable in the middle of a patch, so no text a caller holds is changed.
 	batch bool
-	// decoding is set while a Decode reads the tree: an Unmarshaler it calls may
+	// decoding counts the Decodes reading the tree: an Unmarshaler one calls may
 	// edit the Document, and then no offset may be left stale for the reader.
-	decoding bool
+	decoding atomic.Int32
+	// parsed marks a stream made by Parse, which holds a whole file, as opposed
+	// to the stream behind the Node of a hook.
+	parsed bool
 	// owned reports that src is a buffer the stream allocated and nothing else
 	// refers to: Bytes has not handed it out and no snapshot holds it. Such a
 	// buffer is edited in place, so an edit costs the text it changes and not a
@@ -78,7 +83,20 @@ type docStream struct {
 	// gen counts changes to the tree; a Node from an earlier generation is stale.
 	gen uint32
 
+	// tagText is an upper bound of the written-out tags the stream holds, 0 until
+	// an edit needs it, and tagLeaving the part that a move is about to remove;
+	// see checkAddedTags.
+	tagText, tagLeaving int
+
 	dec decodeState // see document_decode.go
+	// file counts alias expansion over all documents, for the limits that cover
+	// the whole file. It is made when first needed; see docCount.
+	file atomic.Pointer[bind.Shared]
+	// parsedNodes and parsedBytes are the size of the stream as Parse read it,
+	// and writtenNodes and writtenBytes what the program has written into it
+	// since. The limits on the whole file are raised from these; see docCount.
+	parsedNodes, parsedBytes   int32
+	writtenNodes, writtenBytes int32
 	// rng holds the loops over Items and Entries that are running (see node.go),
 	// and rngID numbers them. The first live in the stream, in a few fixed slots,
 	// so that a loop that does not edit costs no allocation; the rest are in the edit
@@ -181,7 +199,7 @@ func Parse(data []byte, opts ...Option) (*Document, error) {
 		// Node offsets are 32-bit to keep the tree small.
 		return nil, fixedLimitErr(LimitMaxInputBytes, "input size", math.MaxInt32-1)
 	}
-	s := &docStream{cfg: cfg}
+	s := &docStream{cfg: cfg, parsed: true}
 	if decodeDocInput != nil {
 		u, enc, err := decodeDocInput(data)
 		if err != nil {
@@ -200,6 +218,7 @@ func Parse(data []byte, opts ...Option) (*Document, error) {
 	if err := s.build(); err != nil {
 		return nil, err
 	}
+	s.parsedNodes, s.parsedBytes = int32(len(s.tree.Nodes)), int32(len(s.src))
 	return &Document{s: s}, nil
 }
 
@@ -212,13 +231,19 @@ func (s *docStream) depth() int {
 
 // buildTree parses src into t and counts the work.
 func (s *docStream) buildTree(t *cst.Tree, src []byte, maxDepth int) error {
+	_, err := s.buildCounted(t, src, maxDepth)
+	return err
+}
+
+// buildCounted is buildTree, and also returns what cst.BuildCounted counts.
+func (s *docStream) buildCounted(t *cst.Tree, src []byte, maxDepth int) (tagText int, err error) {
 	if s.ed == nil {
-		return cst.Build(t, src, maxDepth)
+		return cst.BuildCounted(t, src, maxDepth)
 	}
 	s.ed.work.bytes += len(src)
-	err := cst.Build(t, src, maxDepth)
+	tagText, err = cst.BuildCounted(t, src, maxDepth)
 	s.ed.work.nodes += len(t.Nodes)
-	return err
+	return tagText, err
 }
 
 func (s *docStream) build() error {
@@ -242,16 +267,21 @@ func (s *docStream) build() error {
 			}
 		}
 		b.Finish()
-		return s.checkLimits()
+		return s.checkLimits(p.Written())
 	}
-	if err := s.buildTree(&s.tree, s.src, s.depth()); err != nil {
+	tagText, err := s.buildCounted(&s.tree, s.src, s.depth())
+	if err != nil {
 		return docSyntaxError(err, s.cfg.limits)
 	}
-	return s.checkLimits()
+	return s.checkLimits(tagText)
 }
 
-func (s *docStream) checkLimits() error {
+func (s *docStream) checkLimits(tagText int) error {
 	lim := s.cfg.limits
+	s.tagText = tagText
+	if err := s.cfg.checkTagText(tagText, &s.tree, s.src, s.depth()); err != nil {
+		return err
+	}
 	if lim.MaxDocuments > 0 && len(s.tree.Docs) > lim.MaxDocuments {
 		return limitErr(LimitMaxDocuments, "documents per stream", lim.MaxDocuments, "")
 	}
@@ -368,7 +398,13 @@ func (d *Document) Set(ptr string, v any) error {
 	if err != nil {
 		return staleAsEdit("set", ptr, err)
 	}
-	return d.s.edit(d.idx, opSet, ptr, &val)
+	if err := d.s.edit(d.idx, opSet, ptr, &val); err != nil {
+		return err
+	}
+	if !d.s.ownNode(v) {
+		d.s.wrote(&val)
+	}
+	return nil
 }
 
 // Remove deletes the value at ptr, with its key or its place in the sequence. A
@@ -413,6 +449,17 @@ func valueOf(v any, cfg *config) (edit.Value, error) {
 		c := edit.NewCtx(&x.s.tree, x.s.src, int(x.doc))
 		cp := x.s.copier(cfg)
 		cp.Old, cp.New, cp.Dest = c, c, -1
+		// The aliases followed are those of the source, so it is its file that
+		// counts them.
+		if x.s.cfg.limits.perFile {
+			src, doc := x.s, int(x.doc)
+			cp.Reserve = func(nodes, n int) error {
+				if le := src.chargeFile(doc, &src.cfg, nodes, n, "alias expansion bytes", ""); le != nil {
+					return le
+				}
+				return nil
+			}
+		}
 		v, err := cp.Value(x.i)
 		if errors.Is(err, edit.ErrDepth) {
 			return v, editKind(err)
@@ -454,6 +501,11 @@ func (o editKindOp) name() string {
 // edit applies one operation to document doc and commits it only if the result
 // parses and reads back as intended.
 func (s *docStream) edit(doc int, op editKindOp, ptr string, v *edit.Value) error {
+	if v != nil {
+		if le := s.checkAddedTags(doc, ptr, v); le != nil {
+			return &EditError{Op: op.name(), Pointer: ptr, Kind: le}
+		}
+	}
 	s.freezeRanges()
 	gen := s.gen
 	err := s.editTree(doc, op, ptr, v)
@@ -465,7 +517,7 @@ func (s *docStream) edit(doc int, op editKindOp, ptr string, v *edit.Value) erro
 
 func (s *docStream) editTree(doc int, op editKindOp, ptr string, v *edit.Value) error {
 	fail := func(kind error) error { return &EditError{Op: op.name(), Pointer: ptr, Kind: kind} }
-	if op != opSet || s.batch || s.decoding {
+	if op != opSet || s.batch || s.decoding.Load() > 0 {
 		s.tree.Settle() // only a Set outside a patch works on stale offsets
 	}
 	if len(s.tree.Docs) == 0 && doc == 0 && ptr == "" && op != opRemove && op != opReplace {
@@ -489,7 +541,7 @@ func (s *docStream) editTree(doc int, op editKindOp, ptr string, v *edit.Value) 
 		// cst.ShiftAfterNode). The next Set is planned on such a tree, which is fine
 		// when its target is among the nodes that were true when planning began; if
 		// it is not, or the plan fails, it is planned again on a settled tree.
-		lazy := attempt == 0 && op == opSet && !s.batch && !s.decoding && s.tree.Lagging() && v.IsScalar() && v.Kind != edit.Alias
+		lazy := attempt == 0 && op == opSet && !s.batch && s.decoding.Load() == 0 && s.tree.Lagging() && v.IsScalar() && v.Kind != edit.Alias
 		front := s.tree.Frontier()
 		var c *edit.Ctx
 		if lazy {
@@ -989,6 +1041,7 @@ func (s *docStream) lose() {
 // restore puts a snapshot back. It returns an error only if the text of the
 // snapshot does not parse, which does not happen; the stream then stays as it is.
 func (s *docStream) restore(sn docSnapshot) error {
+	s.tagText = 0 // the older text may hold more tags than were last counted
 	switch {
 	case sn.tree != nil:
 		s.tree = *sn.tree
@@ -1242,7 +1295,7 @@ func (s *docStream) patchScalar(n int32, repls []edit.Repl, v *edit.Value) bool 
 	if s.shared {
 		s.unshare()
 	}
-	if s.batch || s.decoding || noLag {
+	if s.batch || s.decoding.Load() > 0 || noLag {
 		s.tree.ShiftAfter(nd.End, delta)
 	} else {
 		s.tree.ShiftAfterNode(n, nd.End, delta)

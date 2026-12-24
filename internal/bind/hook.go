@@ -3,7 +3,6 @@ package bind
 import (
 	"bytes"
 	"reflect"
-	"sort"
 
 	"oneyaml.dev/go/internal/cst"
 	"oneyaml.dev/go/internal/parse"
@@ -20,6 +19,9 @@ type NodeRef struct {
 	// Stream is the owner of Tree when the tree is a Document's own, and nil
 	// when the subtree was built for this call from recorded events.
 	Stream any
+	// Given is the node the input already holds, to hand on as it is instead of
+	// building one, and GivenDoc the document node around it, if it has one.
+	Given, GivenDoc any
 	// Doc is the index of the document in Stream.
 	Doc int
 	// Root is true when the node is the root of its document.
@@ -32,9 +34,13 @@ type NodeRef struct {
 	// Tree, indexed like Tree.Props (empty where there is no tag).
 	Tags []string
 	// Predefs are the events of anchored nodes outside a built subtree that its
-	// aliases refer to, in document order. A binder reading the subtree defines
-	// them first.
+	// aliases refer to, in document order, for the yaml.v3 dialect. Outer is the
+	// same for the others: a binder reading the subtree borrows it first.
 	Predefs [][]parse.Event
+	Outer   *Outer
+	// Replayed reports that the subtree was built for an alias, so the same source
+	// node may be built again.
+	Replayed bool
 	// Cache points at a slot that lives as long as the document being read. A
 	// hook that is called many times for one document keeps what it computes
 	// from the whole text there (the line index, say) instead of rebuilding it
@@ -57,6 +63,13 @@ var (
 	funcIface reflect.Type
 	funcCall  func(inst any, ref NodeRef) error
 )
+
+// handedOut is the text that a call on the node of a NodeRef can hand out and
+// that its events do not count: the source of the whole node and its comments.
+var handedOut func(ref NodeRef) int
+
+// SetHandedOut registers handedOut. It must run from an init function.
+func SetHandedOut(f func(NodeRef) int) { handedOut = f }
 
 // SetFuncHook registers the second form of self-reading type, the one whose
 // UnmarshalYAML takes a function that decodes the value into any target (the
@@ -84,20 +97,6 @@ var (
 // It must run before the first decode, from an init function.
 func SetV3Hook(handles, isNode func(reflect.Type) bool, call func(inst any, ref NodeRef) error) {
 	v3Handles, v3IsNode, v3Call = handles, isNode, call
-}
-
-// Predefine defines the anchors in evs, the events of anchored nodes, as if
-// they had been read before the document root. Aliases then resolve to them.
-func (b *Binder) Predefine(evs []parse.Event) error {
-	own := b.own
-	for i := range evs {
-		ev := evs[i]
-		if err := b.track(&ev); err != nil {
-			return err
-		}
-	}
-	b.own = own
-	return nil
 }
 
 // hook hands the node at ev to a value whose type reads its own node. It reports
@@ -145,6 +144,7 @@ func (b *Binder) hook(v reflect.Value, ev *parse.Event) (bool, error) {
 		return true, b.skip(ev)
 	}
 	v = deref(v)
+	aliased, at := len(b.replays) > 0, ev.Start
 	var ref NodeRef
 	var err error
 	if ns, ok := b.in.(NodeSource); ok && ev.VersionMajor > 0 {
@@ -155,6 +155,13 @@ func (b *Binder) hook(v reflect.Value, ev *parse.Event) (bool, error) {
 	}
 	if err != nil {
 		return true, err
+	}
+	// The text of the node as a whole and its comments can be asked of it, and an
+	// alias brings them in again.
+	if aliased && !dp.funcUnm && handedOut != nil {
+		if err := b.chargeBytes(handedOut(ref), at); err != nil {
+			return true, err
+		}
 	}
 	ref.Cfg, ref.Cache = b.nestedConfig(), &b.hookCache
 	ref.Scope = &Scope{b: b}
@@ -237,15 +244,19 @@ func (b *Binder) buildNode(first *parse.Event, hint int) (NodeRef, error) {
 	cb.Reset(tree, b.src)
 	cb.Event(&parse.Event{Kind: parse.DocumentStart})
 	var tags []string
+	var tagBuf []byte // reused, so that each kept tag is allocated once
 	var aliases []logRange
+	// Anchors recorded from here on are inside the node.
+	mark := b.recorded()
 	add := func(e *parse.Event) error {
 		before := len(tree.Props)
 		cb.Event(e)
 		if len(tree.Props) > before && e.HasTag() {
-			tb, err := b.in.AppendTag(nil, e)
+			tb, err := b.in.AppendTag(tagBuf[:0], e)
 			if err != nil {
 				return err
 			}
+			tagBuf = tb
 			for len(tags) < len(tree.Props) {
 				tags = append(tags, "")
 			}
@@ -284,39 +295,17 @@ func (b *Binder) buildNode(first *parse.Event, hint int) (NodeRef, error) {
 	for len(tags) < len(tree.Props) {
 		tags = append(tags, "")
 	}
-	ref := NodeRef{Tree: tree, Src: b.src, Node: tree.Docs[0].Root, Tags: tags}
-	ref.Predefs = b.predefs(aliases)
+	ref := NodeRef{Tree: tree, Src: b.src, Node: tree.Docs[0].Root, Tags: tags, Replayed: len(b.replays) > 0}
+	if b.cfg.Dialect != DialectV3 {
+		ref.Outer = b.outerFor(aliases)
+		return ref, nil
+	}
+	predefs, err := b.handOut(aliases, mark, first.Start)
+	if err != nil {
+		return NodeRef{}, err
+	}
+	ref.Predefs = predefs
 	return ref, nil
-}
-
-// predefs copies the recorded events the given alias targets need, and the
-// targets of the aliases inside them, in the order they were defined.
-func (b *Binder) predefs(aliases []logRange) [][]parse.Event {
-	if len(aliases) == 0 {
-		return nil
-	}
-	seen := map[int]bool{}
-	var ranges []logRange
-	for len(aliases) > 0 {
-		r := aliases[len(aliases)-1]
-		aliases = aliases[:len(aliases)-1]
-		if seen[r.start] || r.end > len(b.log) || r.start >= r.end {
-			continue
-		}
-		seen[r.start] = true
-		ranges = append(ranges, r)
-		for _, e := range b.log[r.start:r.end] {
-			if e.Kind == parse.Alias {
-				aliases = append(aliases, logRange{e.AnchorStart, e.AnchorEnd})
-			}
-		}
-	}
-	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })
-	out := make([][]parse.Event, len(ranges))
-	for i, r := range ranges {
-		out[i] = append([]parse.Event(nil), b.log[r.start:r.end]...)
-	}
-	return out
 }
 
 // hookV3 is hook for the yaml.v3 dialect: a null node does not reach a type that
@@ -355,7 +344,7 @@ func (b *Binder) hookV3(v reflect.Value, ev *parse.Event) (bool, error) {
 	var err error
 	if ns, ok := b.in.(NodeSource); ok && ev.VersionMajor > 0 {
 		ref, _ = ns.NodeRef(ev)
-		err = b.skip(ev)
+		err = b.skipGiven(ev)
 	} else {
 		hint := 0
 		if root {

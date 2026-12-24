@@ -12,6 +12,7 @@ package bind
 import (
 	"errors"
 	"io"
+	"math"
 	"reflect"
 	"strconv"
 	"sync/atomic"
@@ -31,6 +32,28 @@ type Input interface {
 	Source() []byte
 	AppendScalar(dst []byte, ev *parse.Event) ([]byte, error)
 	AppendTag(dst []byte, ev *parse.Event) ([]byte, error)
+	// TagLen is the length AppendTag would give a tag written with a declared
+	// %TAG handle, and 0 for every other tag (see parse.Parser.TagLen). node is
+	// the number the input gave an event that is being replayed, and 0 for an
+	// event read for the first time. Percent escapes count as written, so the
+	// count may be above the length of the text built.
+	TagLen(start, end, node int) int
+	// Cost is the most text any call can hand out for the node that ev starts
+	// (see parse.NodeCost). The source states it, because only the source knows
+	// what it makes of its text: the binder never works it out from offsets.
+	Cost(ev *parse.Event) int
+}
+
+// skipper is an Input that can leave out what is below the node it has just
+// started: the next event is the end of that node.
+type skipper interface{ SkipNode() }
+
+// anchorSource is an Input that can leave nodes out and still give the events
+// of an anchored node when an alias asks for it: the node and whatever it needs
+// that have does not report, each complete, in the order to define them. Its
+// Source grows as events are made.
+type anchorSource interface {
+	Anchored(name []byte, have func(name []byte) bool) ([][]parse.Event, error)
 }
 
 // Config holds the options a Binder reads.
@@ -62,6 +85,29 @@ type Config struct {
 	// binder is nested in: a type that reads its own node may start another
 	// binder, and the budget must not start again with each one.
 	Spend *AliasSpend
+
+	// PerFile makes the alias bounds cover all documents of a file. What this
+	// call counts is recorded in File, the part of the document it reads, or in
+	// what Owner gives when File is nil; with neither the call is all there is to
+	// count and needs no record.
+	PerFile bool
+	File    *Doc
+	Owner   FileOwner
+	// Counting says that the documents this binder reads are what the file
+	// gives, after the nodes of the documents before (see Count).
+	Counting bool
+	// FileBounds, when set, bounds the file in place of the bounds above, which
+	// then hold for this call alone: a hook may tighten its own decode, and what
+	// it asks for does not apply to the documents read before.
+	FileBounds *FileLimits
+}
+
+// FileLimits are the bounds on the file under this configuration.
+func (c *Config) FileLimits() FileLimits {
+	if c.FileBounds != nil {
+		return *c.FileBounds
+	}
+	return FileLimits{c.MaxAliasNodes, c.MaxAliasBytes, c.AliasRatio, c.ExactNodes, c.ExactBytes}
 }
 
 // AliasSpend counts alias expansion across the binders of one top-level call.
@@ -416,7 +462,11 @@ type anchorDef struct {
 	seq int
 }
 
-type replay struct{ pos, end int }
+type replay struct {
+	from     *Outer // whose log, or nil for the binder's own
+	pos, end int
+	counted  bool // the target was counted when it was defined
+}
 
 // Binder decodes documents. It is reused between documents and calls; it is not
 // safe for concurrent use.
@@ -428,6 +478,17 @@ type Binder struct {
 	buf []byte // scalar scratch
 
 	// Anchor recording; see track.
+	lazy anchorSource // in, when it is one
+	// logShared says that hooks hold parts of the log, inner caches the aliases in
+	// a range of it, and paid marks the ranges counted as they were defined.
+	logShared bool
+	inner     map[logRange][]logRange
+	paid      map[int]bool
+	// outer is what aliases may refer to beyond this document, ext the targets
+	// found there, and extAt their places in it.
+	outer   *Outer
+	ext     []extern
+	extAt   map[extern]int
 	log     []parse.Event
 	anchors map[string]anchorDef
 	open    []openAnchor
@@ -442,6 +503,11 @@ type Binder struct {
 	// the first hook runs and dropped with the document. The budget of a call must
 	// not live in this binder, which is pooled and reused by later calls.
 	spendp *AliasSpend
+	// priorNodes is the nodes of the documents before this one, while Counting.
+	priorNodes int
+	// fileNodes and fileBytes are the counts of the call at which they are next
+	// held against the bounds on the whole file.
+	fileNodes, fileBytes int
 	// hookCache is the Cache of the NodeRefs handed out in this document.
 	hookCache any
 	// jsonBuf is scratch for the JSON text handed to a json.Unmarshaler.
@@ -488,10 +554,88 @@ func New(cfg Config) *Binder { return &Binder{cfg: cfg} }
 // Reset points b at a new input and clears all per-stream state, keeping
 // buffers.
 func (b *Binder) Reset(in Input, cfg Config) {
+	b.lazy, _ = in.(anchorSource)
 	b.in, b.src, b.cfg = in, in.Source(), cfg
 	b.started, b.inDoc = false, false
 	b.resetDoc()
 }
+
+// Count makes the documents read from here part of the file owner: they come
+// after prior nodes of earlier documents.
+func (b *Binder) Count(owner FileOwner, prior int) {
+	b.cfg.File, b.cfg.Owner, b.cfg.Counting, b.priorNodes = nil, owner, true, prior
+	b.fileNodes, b.fileBytes = 0, 0
+}
+
+// OwnNodes is the number of nodes the current document has held so far.
+func (b *Binder) OwnNodes() int { return b.own }
+
+// fileDoc returns the record of the document being read in the counts of its
+// file, or nil when this call is all there is to count.
+func (b *Binder) fileDoc() *Doc {
+	if b.cfg.File == nil && b.cfg.Owner != nil {
+		b.cfg.File = b.cfg.Owner.DocCount()
+	}
+	return b.cfg.File
+}
+
+// The bounds on the whole file are shared, and taking them costs a lock, so a
+// call holds its counts against them only every so many nodes or bytes, and once
+// more when it ends (see Flush). Each document's own bounds are checked at every
+// charge. A read can therefore go past the bound on the file by less than one
+// block before it is refused.
+const (
+	fileBlockNodes = 64
+	fileBlockBytes = 4 << 10
+)
+
+// fileDue reports whether the counts of the call have reached a block's end.
+func (b *Binder) fileDue(sp *AliasSpend) bool {
+	return b.cfg.PerFile && (sp.Nodes >= b.fileNodes || sp.Bytes >= b.fileBytes)
+}
+
+// chargeFile holds what this call has counted so far against the bounds on the
+// whole file. what names the bytes in the error.
+func (b *Binder) chargeFile(off int, what string) error {
+	d := b.fileDoc()
+	if d == nil {
+		// There is no file to count for; do not ask again.
+		b.fileNodes, b.fileBytes = math.MaxInt, math.MaxInt
+		return nil
+	}
+	var given int
+	if b.cfg.Counting {
+		given = b.priorNodes + b.own
+	} else {
+		given = int(d.File().GivenNodes.Load())
+	}
+	sp := b.spender()
+	field, max := d.Read(sp.Nodes, sp.Bytes, b.cfg.FileLimits(), given)
+	switch field {
+	case "":
+		b.fileNodes = sp.Nodes + min(fileBlockNodes, math.MaxInt-sp.Nodes)
+		b.fileBytes = sp.Bytes + min(fileBlockBytes, math.MaxInt-sp.Bytes)
+		return nil
+	case "MaxAliasNodes":
+		what = "alias expansion nodes"
+	}
+	return b.limit(field, WholeFile+what, max, off)
+}
+
+// Flush holds what the call has counted since the last block against the bounds
+// on the whole file. Call it when a read ends, however it ends.
+func (b *Binder) Flush() error {
+	if !b.cfg.PerFile {
+		return nil
+	}
+	if sp := b.spender(); sp.Nodes == 0 && sp.Bytes == 0 {
+		return nil
+	}
+	return b.chargeFile(b.docStart.Start, aliasBytes)
+}
+
+// WholeFile starts the name of a bound that covers all documents of a file.
+const WholeFile = "whole-file "
 
 // Hooks returns how many nodes have been handed to node hooks. A caller that
 // reuses the source bytes compares it before and after a decode: a hook may have
@@ -501,6 +645,7 @@ func (b *Binder) Hooks() int { return b.hooks }
 // Release drops the input so a pooled Binder does not keep the source alive.
 func (b *Binder) Release() {
 	b.in, b.src = nil, nil
+	b.cfg.File, b.cfg.Owner, b.cfg.FileBounds = nil, nil, nil
 	clear(b.vals[:cap(b.vals)])
 	b.vals = b.vals[:0]
 	clear(b.pairs[:cap(b.pairs)])
@@ -531,7 +676,7 @@ func (b *Binder) Release() {
 }
 
 func (b *Binder) resetDoc() {
-	b.log = b.log[:0]
+	b.resetLog()
 	clear(b.anchors)
 	b.open = b.open[:0]
 	b.depth = 0
@@ -540,6 +685,7 @@ func (b *Binder) resetDoc() {
 	b.own = 0
 	b.hookCache = nil
 	b.spend = AliasSpend{}
+	b.fileNodes, b.fileBytes = 0, 0
 	b.spendp = nil
 	b.tdepth = 0
 	b.terrs, b.rootSeen = b.terrs[:0], false
@@ -680,6 +826,14 @@ func (b *Binder) endDocument() error {
 	return nil
 }
 
+// checkScalar holds a scalar to the bound on its size.
+func (b *Binder) checkScalar(ev *parse.Event) error {
+	if max := b.cfg.MaxScalarBytes; max > 0 && ev.Kind == parse.Scalar && ev.End-ev.Start > max {
+		return b.limit("MaxScalarBytes", "scalar size", max, ev.Start)
+	}
+	return nil
+}
+
 // next returns the next event: from the innermost alias replay if one is
 // running, else from the input.
 func (b *Binder) next() (parse.Event, error) {
@@ -689,35 +843,73 @@ func (b *Binder) next() (parse.Event, error) {
 			b.replays = b.replays[:len(b.replays)-1]
 			continue
 		}
-		ev := b.log[r.pos]
 		r.pos++
-		switch ev.Kind {
-		case parse.Scalar:
-			if err := b.charge(ev.End-ev.Start, ev.Start); err != nil {
-				return ev, err
-			}
-		case parse.SequenceStart, parse.MappingStart:
-			if err := b.charge(0, ev.Start); err != nil {
-				return ev, err
-			}
+		if r.from != nil {
+			return b.borrowed(r.from, r.pos-1)
 		}
-		return ev, nil
+		return b.replayed(r.pos-1, r.counted)
 	}
 	ev, err := b.in.Next()
 	if err != nil {
 		return ev, err
 	}
+	if b.lazy != nil {
+		b.src = b.in.Source()
+	}
 	if err := b.track(&ev); err != nil {
 		return ev, err
 	}
+	// A binder nested in a hook reads again what the read around it has counted,
+	// so only what it replays for an alias adds to the count.
+	if ev.TagEnd > ev.TagStart && b.cfg.Spend == nil {
+		if err := b.chargeTag(ev.TagStart, ev.TagEnd); err != nil {
+			return ev, err
+		}
+	}
 	return ev, nil
 }
+
+// chargeTag counts a tag under a declared handle against the alias byte bound,
+// with what aliases use, before the tag is built.
+func (b *Binder) chargeTag(start, end int) error {
+	n := b.in.TagLen(start, end, 0)
+	if n == 0 {
+		return nil
+	}
+	sp := b.spender()
+	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
+	if b.fileDue(sp) {
+		if err := b.chargeFile(start, tagBytes); err != nil {
+			err.(*Error).Category = TagText
+			return err
+		}
+	}
+	if max := b.maxAliasBytes(); max > 0 && sp.Bytes > max {
+		err := b.limit("MaxAliasBytes", tagBytes, max, start)
+		err.(*Error).Category = TagText
+		return err
+	}
+	return nil
+}
+
+const tagBytes = "written-out tag bytes"
+
+// TagText is the Category of the limit error for a tag that went over the alias
+// byte bound; its Offset is that of the tag.
+const TagText = "tag-text"
 
 // charge counts one node and n scalar bytes against the alias budget.
 func (b *Binder) charge(n, off int) error {
 	sp := b.spender()
 	sp.Nodes++
-	sp.Bytes += n
+	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
+	// The file first: for a single document both bounds are the same, and the
+	// error should say that the bound covers the file.
+	if b.fileDue(sp) {
+		if err := b.chargeFile(off, aliasBytes); err != nil {
+			return err
+		}
+	}
 	own := b.own
 	if b.cfg.Spend != nil {
 		own = sp.Own
@@ -730,15 +922,37 @@ func (b *Binder) charge(n, off int) error {
 			return b.limit("MaxAliasNodes", "alias expansion nodes", max, off)
 		}
 	}
-	if max := b.cfg.MaxAliasBytes; max > 0 {
-		if r := b.cfg.AliasRatio; r > 0 && !b.cfg.ExactBytes && r*b.cfg.InputBytes > max {
-			max = r * b.cfg.InputBytes
-		}
-		if sp.Bytes > max {
-			return b.limit("MaxAliasBytes", "alias expansion bytes", max, off)
+	return b.overBytes(off)
+}
+
+// chargeBytes counts n bytes, and no node, against the alias budget.
+func (b *Binder) chargeBytes(n, off int) error {
+	sp := b.spender()
+	sp.Bytes += min(n, math.MaxInt-sp.Bytes)
+	if b.fileDue(sp) {
+		if err := b.chargeFile(off, aliasBytes); err != nil {
+			return err
 		}
 	}
+	return b.overBytes(off)
+}
+
+const aliasBytes = "alias expansion bytes"
+
+func (b *Binder) overBytes(off int) error {
+	if max := b.maxAliasBytes(); max > 0 && b.spender().Bytes > max {
+		return b.limit("MaxAliasBytes", aliasBytes, max, off)
+	}
 	return nil
+}
+
+// maxAliasBytes is the alias byte bound for this input; zero means none.
+func (b *Binder) maxAliasBytes() int {
+	max := b.cfg.MaxAliasBytes
+	if r := b.cfg.AliasRatio; max > 0 && r > 0 && !b.cfg.ExactBytes && r*b.cfg.InputBytes > max {
+		max = r * b.cfg.InputBytes
+	}
+	return max
 }
 
 // track watches a live event: it counts nodes, applies the scalar-size limit and
@@ -753,33 +967,33 @@ func (b *Binder) track(ev *parse.Event) error {
 	switch ev.Kind {
 	case parse.Scalar:
 		b.own++
-		if max := b.cfg.MaxScalarBytes; max > 0 && ev.End-ev.Start > max {
-			return b.limit("MaxScalarBytes", "scalar size", max, ev.Start)
+		if err := b.checkScalar(ev); err != nil {
+			return err
 		}
 		if ev.AnchorEnd > ev.AnchorStart {
-			start := len(b.log)
-			b.log = append(b.log, *ev)
+			start := b.recorded()
+			b.record(ev)
 			b.seq++
 			b.setAnchor(string(b.src[ev.AnchorStart:ev.AnchorEnd]), start, start+1, b.seq)
 		} else if len(b.open) > 0 {
-			b.log = append(b.log, *ev)
+			b.record(ev)
 		}
 	case parse.SequenceStart, parse.MappingStart:
 		b.own++
 		if ev.AnchorEnd > ev.AnchorStart {
-			b.open = append(b.open, openAnchor{string(b.src[ev.AnchorStart:ev.AnchorEnd]), len(b.log), b.depth, b.seq + 1})
+			b.open = append(b.open, openAnchor{string(b.src[ev.AnchorStart:ev.AnchorEnd]), b.recorded(), b.depth, b.seq + 1})
 			b.seq++
 		}
 		if len(b.open) > 0 {
-			b.log = append(b.log, *ev)
+			b.record(ev)
 		}
 		b.depth++
 	case parse.SequenceEnd, parse.MappingEnd:
 		b.depth--
 		if n := len(b.open); n > 0 {
-			b.log = append(b.log, *ev)
+			b.record(ev)
 			if top := b.open[n-1]; top.depth == b.depth {
-				b.setAnchor(top.name, top.start, len(b.log), top.seq)
+				b.setAnchor(top.name, top.start, b.recorded(), top.seq)
 				b.open = b.open[:n-1]
 			}
 		}
@@ -787,6 +1001,18 @@ func (b *Binder) track(ev *parse.Event) error {
 		b.own++
 		name := b.src[ev.Start+1 : ev.End]
 		r, ok := b.anchors[string(name)]
+		if !ok && b.outer != nil {
+			if t, found := b.outer.lookup(name, b.src, ev.Start); found {
+				r, ok = anchorDef{logRange: b.refer(t)}, true
+			}
+		}
+		if !ok && b.lazy != nil {
+			if err := b.fetch(name); err != nil {
+				return err
+			}
+			name = b.src[ev.Start+1 : ev.End]
+			r, ok = b.anchors[string(name)]
+		}
 		// The alias names the latest definition written before it. That is a node
 		// that contains the alias when an open anchor of the name is newer than
 		// every finished one.
@@ -803,10 +1029,43 @@ func (b *Binder) track(ev *parse.Event) error {
 		}
 		ev.AnchorStart, ev.AnchorEnd = r.start, r.end
 		if len(b.open) > 0 {
-			b.log = append(b.log, *ev)
+			b.record(ev)
 		}
 	}
 	return nil
+}
+
+// fetch defines the node that the alias of this name refers to, which a lazy
+// input left out when it was passed by.
+func (b *Binder) fetch(name []byte) error {
+	evs, err := b.lazy.Anchored(name, func(n []byte) bool {
+		_, ok := b.anchors[string(n)]
+		return ok
+	})
+	if err != nil {
+		return err
+	}
+	b.src = b.in.Source()
+	// What is still being recorded would take the fetched events for its own, so
+	// it is given up: the input gives it again if an alias asks for it.
+	b.open = b.open[:0]
+	for _, e := range evs {
+		if err := b.Predefine(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// skipGiven passes by the node that starts with ev, which a hook has been given
+// as it is. A lazy input does not make its events at all.
+func (b *Binder) skipGiven(ev *parse.Event) error {
+	if s, ok := b.in.(skipper); ok && len(b.replays) == 0 && (ev.Kind == parse.SequenceStart || ev.Kind == parse.MappingStart) {
+		s.SkipNode()
+		// A recording that this node is part of is not complete any more.
+		b.open = b.open[:0]
+	}
+	return b.skip(ev)
 }
 
 func (b *Binder) setAnchor(name string, start, end, seq int) {
@@ -817,12 +1076,6 @@ func (b *Binder) setAnchor(name string, start, end, seq int) {
 		return // an anchor written inside this node redefined the name
 	}
 	b.anchors[name] = anchorDef{logRange{start, end}, seq}
-}
-
-// expand starts replaying the target of the alias event ev. The next event is
-// the first event of the target node.
-func (b *Binder) expand(ev *parse.Event) {
-	b.replays = append(b.replays, replay{ev.AnchorStart, ev.AnchorEnd})
 }
 
 // skip consumes the rest of the node that starts with ev. Aliases are not
@@ -1009,6 +1262,14 @@ func (b *Binder) nestedConfig() Config {
 			b.spendp = &sp
 		}
 		cfg.Spend = b.spendp
+	}
+	if cfg.PerFile {
+		// What the hook keeps or decodes belongs to the same file, which by now
+		// has given this document's nodes too.
+		if d := b.fileDoc(); d != nil && cfg.Counting {
+			d.File().GivenNodes.Store(int64(b.priorNodes + b.own))
+		}
+		cfg.File, cfg.Owner, cfg.Counting = b.cfg.File, nil, false
 	}
 	return cfg
 }

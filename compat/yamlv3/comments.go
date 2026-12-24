@@ -74,9 +74,8 @@ type commentState struct {
 	// firstKey is set while the first key of a mapping that is the value of the
 	// key before it is placed: nothing but that key's colon comes before it.
 	firstKey bool
-	// gap and text are reused by gapComments.
-	gap  []gapLine
-	text []byte
+	// gap is reused by gapComments.
+	gap []gapLine
 	// pendHead and pendLine are comments that yaml.v3 puts on the first scalar
 	// inside a block collection rather than on the collection: they wait here for
 	// that scalar.
@@ -160,6 +159,30 @@ func lineEnd(src []byte, i int) int {
 	return i
 }
 
+// lineSpans remembers the last two lines found, so that a long line with many
+// nodes on it is walked once and not once for each.
+type lineSpans [2]struct{ lo, hi int }
+
+// lineOf is lineStart, remembered for the lines last asked about.
+func (b *builder) lineOf(src []byte, i int) int {
+	if len(src) != len(b.sh.li.src) {
+		return lineStart(src, i)
+	}
+	l := &b.sh.lines
+	for _, x := range l {
+		if x.hi > 0 && x.lo <= i && i <= x.hi {
+			return x.lo
+		}
+	}
+	lo, hi := lineStart(src, i), lineEnd(src, i)
+	if stepCount != nil {
+		stepCount.Add(int64(hi - lo))
+	}
+	l[1] = l[0]
+	l[0].lo, l[0].hi = lo, hi
+	return lo
+}
+
 // lineComment returns the comment that starts on the line of offset i after
 // optional blanks and one comma, or "".
 func lineComment(src []byte, i int) string {
@@ -187,6 +210,12 @@ type span struct{ a, b int }
 // line starting at ls, in text order, appending them to dst. blankBelow is the
 // number of blank lines between the block and ls.
 func (b *builder) commentBlockAbove(src []byte, ls int, dst []span) (block []span, start int, blankBelow int) {
+	if m := b.sh.memo(src); m != nil {
+		if a, ok := m.above[ls]; ok {
+			return append(dst[:0], a.block...), a.start, a.blankBelow
+		}
+		defer func() { m.above[ls] = aboveBlock{append([]span(nil), block...), start, blankBelow} }()
+	}
 	i := ls
 	// prevLine returns the line that ends just before offset i, without its line
 	// break.
@@ -253,6 +282,9 @@ func (b *builder) commentBlockAbove(src []byte, ls int, dst []span) (block []spa
 
 // joinSpans joins the lines of a comment block with line breaks.
 func joinSpans(src []byte, block []span) string {
+	if len(block) == 0 {
+		return ""
+	}
 	if len(block) == 1 {
 		return string(src[block[0].a:block[0].b])
 	}
@@ -269,6 +301,77 @@ func joinSpans(src []byte, block []span) string {
 		sb.Write(src[s.a:s.b])
 	}
 	return sb.String()
+}
+
+// commentMemo holds what has been read of a source's comments, by place, so
+// that a comment is read once however many nodes are built around it: hook
+// calls through aliases to anchors inside one another build it again each.
+type commentMemo struct {
+	lines  map[int]string
+	blocks map[[2]int]string
+	above  map[int]aboveBlock
+	texts  map[[2]int]string
+}
+
+type aboveBlock struct {
+	block             []span
+	start, blankBelow int
+}
+
+// memo returns the memo for src, or nil where nothing is read twice: in the one
+// build of a whole document.
+func (sh *buildShared) memo(src []byte) *commentMemo {
+	if sh.li.marks == nil || len(src) != len(sh.li.src) {
+		return nil
+	}
+	if sh.read == nil {
+		sh.read = &commentMemo{lines: map[int]string{}, blocks: map[[2]int]string{}, above: map[int]aboveBlock{}, texts: map[[2]int]string{}}
+	}
+	return sh.read
+}
+
+// lineComment is lineComment, remembered.
+func (b *builder) lineComment(src []byte, i int) string {
+	m := b.sh.memo(src)
+	if m == nil {
+		return lineComment(src, i)
+	}
+	text, ok := m.lines[i]
+	if !ok {
+		text = lineComment(src, i)
+		m.lines[i] = text
+	}
+	return text
+}
+
+// textAt is string(text), one string for the text read above the line at ls.
+func (b *builder) textAt(ls int, text []byte) string {
+	m := b.sh.memo(b.ref.Src)
+	if m == nil {
+		return string(text)
+	}
+	at := [2]int{ls, len(text)}
+	s, ok := m.texts[at]
+	if !ok || s != string(text) {
+		s = string(text)
+		m.texts[at] = s
+	}
+	return s
+}
+
+// joinSpans is joinSpans, remembered.
+func (b *builder) joinSpans(src []byte, block []span) string {
+	m := b.sh.memo(src)
+	if m == nil || len(block) == 0 {
+		return joinSpans(src, block)
+	}
+	at := [2]int{block[0].a, block[len(block)-1].b}
+	text, ok := m.blocks[at]
+	if !ok {
+		text = joinSpans(src, block)
+		m.blocks[at] = text
+	}
+	return text
 }
 
 // commentsFor sets the comments of the node n that was built from tree node c.
@@ -290,10 +393,10 @@ func (b *builder) commentsFor(t *cst.Tree, c int32, n *Node, r role) {
 			i++
 		}
 		if i < len(src) && src[i] == ':' {
-			n.LineComment = lineComment(src, i+1)
-		} else if nd.Start != nd.End && explicitKeyLine(src, start) {
+			n.LineComment = b.lineComment(src, i+1)
+		} else if nd.Start != nd.End && explicitKeyLine(src, b.lineOf(src, start), start) {
 			// "? key # c": the key stands alone on its line.
-			n.LineComment = lineComment(src, end)
+			n.LineComment = b.lineComment(src, end)
 		}
 	case nd.Kind == cst.Scalar && (nd.Style == scan.Literal || nd.Style == scan.Folded):
 		// The comment goes after the header, which is on the first line.
@@ -301,10 +404,10 @@ func (b *builder) commentsFor(t *cst.Tree, c int32, n *Node, r role) {
 		for i < len(src) && (src[i] == '+' || src[i] == '-' || src[i] >= '0' && src[i] <= '9') {
 			i++
 		}
-		n.LineComment = lineComment(src, i)
+		n.LineComment = b.lineComment(src, i)
 	case nd.Kind == cst.Scalar || nd.Kind == cst.Alias || (nd.Kind != cst.Scalar && (nd.Flow || nd.Pair)):
 		if r != roleKey && !(nd.Kind == cst.Scalar && nd.Start == nd.End) {
-			n.LineComment = lineComment(src, end)
+			n.LineComment = b.lineComment(src, end)
 		}
 	}
 	// Head comment, and foot comment of what came before.
@@ -322,8 +425,8 @@ func (b *builder) commentsFor(t *cst.Tree, c int32, n *Node, r role) {
 		}
 	}
 	if (r == roleKey || r == roleItem || r == roleRoot || valueScalar || flowParent && r != roleValue) && (!collection || r == roleItem) {
-		col, ok := firstOnLineIn(src, start, valueScalar, flowParent)
-		if ls := lineStart(src, start); ok && ls+1 != b.cs.headLine {
+		col, ok := firstOnLineIn(src, b.lineOf(src, start), start, valueScalar, flowParent)
+		if ls := b.lineOf(src, start); ok && ls+1 != b.cs.headLine {
 			b.cs.headLine = ls + 1
 			b.cs.firstKey = r == roleKey && nd.Parent != 0 && c == nd.Parent+1
 			if b.cs.seenToken || dashAbove(src, ls) {
@@ -343,18 +446,18 @@ func (b *builder) commentsFor(t *cst.Tree, c int32, n *Node, r role) {
 					case blank == 0 && b.cs.seenToken && bstart > 0 && indentOf("", src, bstart) > col && !b.blankAbove(bstart):
 						// The comment is indented deeper than the node after it, so it ends
 						// the collection before: it is a foot comment.
-						b.footFor(joinSpans(src, block), indentOf("", src, bstart))
+						b.footFor(b.joinSpans(src, block), indentOf("", src, bstart))
 					case blank == 0:
-						n.HeadComment = joinSpans(src, block)
+						n.HeadComment = b.joinSpans(src, block)
 						b.cs.tokenHead = dashLine(src, bstart)
 					default:
 						// Separated from this node by blank lines.
 						if !b.cs.seenToken {
 							// The start of the document: see documentComments.
 						} else if bstart > 0 && b.blankAbove(bstart) {
-							n.HeadComment = joinSpans(src, block) + "\n"
+							n.HeadComment = b.joinSpans(src, block) + "\n"
 						} else if bstart > 0 {
-							b.footFor(joinSpans(src, block), indentOf("", src, bstart))
+							b.footFor(b.joinSpans(src, block), indentOf("", src, bstart))
 						}
 					}
 				}
@@ -363,15 +466,15 @@ func (b *builder) commentsFor(t *cst.Tree, c int32, n *Node, r role) {
 					// previous content, is that content's foot comment.
 					block2, bstart2, _ := b.commentBlockAbove(src, bstart, nil)
 					if len(block2) > 0 && bstart2 > 0 && !b.blankAbove(bstart2) {
-						b.footFor(joinSpans(src, block2), indentOf("", src, bstart2))
+						b.footFor(b.joinSpans(src, block2), indentOf("", src, bstart2))
 					}
 				}
 			}
 			if r == roleItem {
 				// An item is indented to its dash, not to the text after it, and the
 				// dash may be on the line above ("- # c" and then the item).
-				col = indentOf("", src, lineStart(src, start))
-				if ls := lineStart(src, start); ls > 0 && len(bytes.TrimSpace(src[ls:start])) == 0 {
+				col = indentOf("", src, b.lineOf(src, start))
+				if ls := b.lineOf(src, start); ls > 0 && len(bytes.TrimSpace(src[ls:start])) == 0 {
 					pl := lineStart(src, ls-1)
 					if dashComment(bytes.TrimSpace(src[pl : ls-1])) {
 						col = indentOf("", src, pl)
@@ -379,9 +482,9 @@ func (b *builder) commentsFor(t *cst.Tree, c int32, n *Node, r role) {
 				}
 			}
 			ind := col
-			if r == roleKey && nd.Kind == cst.Scalar && nd.Start != nd.End && explicitKeyLine(src, start) {
+			if r == roleKey && nd.Kind == cst.Scalar && nd.Start != nd.End && explicitKeyLine(src, b.lineOf(src, start), start) {
 				// An explicit key is indented to its "?".
-				ind = bytes.LastIndexByte(src[lineStart(src, start):start], '?')
+				ind = bytes.LastIndexByte(src[b.lineOf(src, start):start], '?')
 			}
 			if r != roleValue {
 				b.cs.recent = append(b.cs.recent, newRecent(n, col, ind, r == roleItem))
@@ -483,7 +586,7 @@ func (b *builder) footOnce(block []span, col int) {
 		return
 	}
 	b.cs.footRng = r
-	b.footFor(joinSpans(b.ref.Src, block), col)
+	b.footFor(b.joinSpans(b.ref.Src, block), col)
 }
 
 // spanRange returns the range covered by the comment lines of block.
@@ -577,8 +680,10 @@ func (b *builder) gapComments(src []byte, ls int, n *Node) bool {
 	}
 	nodeCol := indentOf("", src, ls)
 	firstEmpty := !lines[0].blank
-	text := b.cs.text[:0]
-	defer func() { b.cs.text = text[:0] }()
+	// The buffer outlives the build: a long comment would otherwise be
+	// assembled in new memory every time.
+	text := b.sh.text[:0]
+	defer func() { b.sh.text = text[:0] }()
 	var textCol, startIdx, textLo, textHi int
 	recentEmpty := false
 	for idx, l := range lines {
@@ -586,7 +691,7 @@ func (b *builder) gapComments(src []byte, ls int, n *Node) bool {
 			if !recentEmpty {
 				if firstEmpty && ((startIdx == 0 && !lines[0].tokenLine && !b.cs.prevEmpty && !b.cs.firstKey) || textCol < indent) {
 					if len(text) > 0 {
-						b.footFor(string(text), textCol)
+						b.footFor(b.textAt(ls, text), textCol)
 						text = text[:0]
 					}
 				} else if len(text) > 0 {
@@ -598,7 +703,7 @@ func (b *builder) gapComments(src []byte, ls int, n *Node) bool {
 			continue
 		}
 		if len(text) > 0 && l.col < indent && l.col != textCol {
-			b.footFor(string(text), textCol)
+			b.footFor(b.textAt(ls, text), textCol)
 			text = text[:0]
 		}
 		if len(text) == 0 {
@@ -621,15 +726,15 @@ func (b *builder) gapComments(src []byte, ls int, n *Node) bool {
 		// other block above the dash heads the collection; a block above that one,
 		// set off by a blank line and directly under the content, is the foot.
 		if above, astart, ablank := b.commentBlockAbove(src, tokLS, nil); len(above) > 0 && astart > 0 {
-			if ablank > 0 && !b.blankAbove(astart) && !b.pendingHolds(joinSpans(src, above), tokLS, spanRange(above)) {
+			if ablank > 0 && !b.blankAbove(astart) && !b.pendingHolds(b.joinSpans(src, above), tokLS, spanRange(above)) {
 				b.footOnce(above, indentOf("", src, astart))
 			} else {
-				aboveHead = joinSpans(src, above)
+				aboveHead = b.joinSpans(src, above)
 				aboveRng = spanRange(above)
 				if ablank > 0 {
 					aboveHead += "\n"
 				}
-				if up2, s2, blank2 := b.commentBlockAbove(src, astart, nil); len(up2) > 0 && blank2 > 0 && s2 > 0 && !b.blankAbove(s2) && !b.pendingHolds(joinSpans(src, up2), tokLS, spanRange(up2)) {
+				if up2, s2, blank2 := b.commentBlockAbove(src, astart, nil); len(up2) > 0 && blank2 > 0 && s2 > 0 && !b.blankAbove(s2) && !b.pendingHolds(b.joinSpans(src, up2), tokLS, spanRange(up2)) {
 					b.footOnce(up2, indentOf("", src, s2))
 				}
 			}
@@ -639,10 +744,10 @@ func (b *builder) gapComments(src []byte, ls int, n *Node) bool {
 		return true
 	}
 	if nodeCol < indent && nodeCol != textCol {
-		b.footFor(string(text), textCol)
+		b.footFor(b.textAt(ls, text), textCol)
 		return true
 	}
-	n.HeadComment = string(text)
+	n.HeadComment = b.textAt(ls, text)
 	b.cs.tokenHead = lines[0].tokenLine
 	b.cs.textLo = textLo
 	b.cs.headRng = srcRange{textLo, textHi}
@@ -666,7 +771,7 @@ func (b *builder) gapComments(src []byte, ls int, n *Node) bool {
 			b.cs.headRng = srcRange{}
 			n.HeadComment = h + "\n" + n.HeadComment
 		} else if above, _, ablank := b.commentBlockAbove(src, tokLS, nil); len(above) > 0 && ablank == 0 {
-			h := joinSpans(src, above)
+			h := b.joinSpans(src, above)
 			b.cs.keepHead = h
 			b.cs.headRng = srcRange{}
 			n.HeadComment = h + "\n" + n.HeadComment
@@ -885,7 +990,7 @@ func (b *builder) documentComments(d *Node) {
 			// the content, is the foot comment of that content.
 			spans, s2, _ := b.commentBlockAbove(src, first, nil)
 			if len(spans) > 0 && s2 > 0 && !b.blankAbove(s2) {
-				b.footFor(joinSpans(src, spans), indentOf("", src, s2))
+				b.footFor(b.joinSpans(src, spans), indentOf("", src, s2))
 			}
 		}
 		return
@@ -1233,7 +1338,7 @@ func (b *builder) headerComment(t *cst.Tree, c int32, src []byte, collection boo
 		if e < 0 || !collection {
 			return ""
 		}
-		return lineComment(src, e)
+		return b.lineComment(src, e)
 	}
 	if nd.Kind == cst.Scalar && nd.Start == nd.End {
 		return ""
@@ -1267,8 +1372,7 @@ func (b *builder) headerComment(t *cst.Tree, c int32, src []byte, collection boo
 
 // explicitKeyLine reports whether the node that starts at pos is the key of a
 // "?" entry that begins its line.
-func explicitKeyLine(src []byte, pos int) bool {
-	ls := lineStart(src, pos)
+func explicitKeyLine(src []byte, ls, pos int) bool {
 	pre := bytes.TrimRight(src[ls:pos], " \t")
 	if len(pre) == 0 || pre[len(pre)-1] != '?' {
 		return false
@@ -1299,8 +1403,7 @@ func startsLine(src []byte, pos int) bool {
 
 // firstOnLineIn is firstOnLine, also letting a mapping value count when only a
 // ":" comes before it and a flow entry when only a "," does.
-func firstOnLineIn(src []byte, pos int, colon, comma bool) (int, bool) {
-	ls := lineStart(src, pos)
+func firstOnLineIn(src []byte, ls, pos int, colon, comma bool) (int, bool) {
 	for _, c := range src[ls:pos] {
 		if c != ' ' && c != '\t' && c != '-' && c != '?' && !(colon && c == ':') && !(comma && c == ',') {
 			return 0, false
@@ -1336,13 +1439,13 @@ func (b *builder) docStartHead(src []byte, block []span, bstart, blank int) (str
 	}
 	var parts []string
 	if above, _, abBlank := b.commentBlockAbove(src, pl, nil); len(above) > 0 && abBlank == 0 {
-		parts = append(parts, joinSpans(src, above))
+		parts = append(parts, b.joinSpans(src, above))
 	}
 	if len(rest) > 0 {
 		parts = append(parts, string(rest))
 	}
 	if len(block) > 0 {
-		parts = append(parts, joinSpans(src, block))
+		parts = append(parts, b.joinSpans(src, block))
 	}
 	if len(parts) == 0 {
 		return "", false

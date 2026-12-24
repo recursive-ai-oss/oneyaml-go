@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	oneyaml "oneyaml.dev/go"
+	"oneyaml.dev/go/internal/compatopt"
 )
 
 // The conversion walks the first document of a parsed stream and writes JSON
@@ -30,12 +31,20 @@ const (
 // as the primary decoder computes it.
 var limits = oneyaml.DefaultLimits()
 
+// The counting the decoder does, taken from the root package, whose init has run.
+var (
+	nodeCost      = compatopt.NodeCost.(func(oneyaml.Node) int)
+	parsedTagText = compatopt.ParsedTagText.(func(*oneyaml.Document) int)
+)
+
 type entry struct {
 	ko, kl int32 // key text in walker.kbuf
 	prio   int32 // 0 for a key written in the mapping, >0 for merged keys; lower wins
 	idx    int32 // position, to let a later duplicate win
 	kk     skind // what the key resolved to: keys of different kinds are different keys
 	v      oneyaml.Node
+	// aliased says the entry was collected from behind an alias.
+	aliased bool
 }
 
 type anchorDef struct {
@@ -80,11 +89,19 @@ func (w *walker) release() {
 	walkers.Put(w)
 }
 
+// testBounds is the bounds a test has set, as options; see compatopt.
+func testBounds() []oneyaml.Option {
+	if compatopt.TestMaxAliasBytes <= 0 {
+		return nil
+	}
+	return []oneyaml.Option{oneyaml.Limits(oneyaml.LimitSet{MaxAliasBytes: compatopt.TestMaxAliasBytes, MaxAliasNodes: compatopt.TestMaxAliasNodes})}
+}
+
 // convert parses y and writes the first document as JSON into w.out.
 func (w *walker) convert(y []byte, strict bool, tt reflect.Type) error {
 	// Only the first document is read, so only the first document is parsed.
 	y = firstDocument(y)
-	doc, err := oneyaml.Parse(y)
+	doc, err := oneyaml.Parse(y, testBounds()...)
 	if err != nil {
 		return noOption(err)
 	}
@@ -92,6 +109,14 @@ func (w *walker) convert(y []byte, strict bool, tt reflect.Type) error {
 	w.strict = strict
 	w.nodeBudget = max(limits.MaxAliasNodes, aliasNodeFactor*len(y))
 	w.byteBudget = max(limits.MaxAliasBytes, aliasNodeFactor*len(y))
+	if compatopt.TestMaxAliasNodes > 0 {
+		w.nodeBudget = compatopt.TestMaxAliasNodes
+	}
+	if compatopt.TestMaxAliasBytes > 0 {
+		w.byteBudget = compatopt.TestMaxAliasBytes
+	}
+	// Parse has counted the written-out tags; aliases add to the same figure.
+	w.aliasBytes = parsedTagText(doc)
 	w.out = w.out[:0]
 	if doc.Len() == 0 {
 		w.out = append(w.out, "null"...)
@@ -296,13 +321,15 @@ type vframe struct {
 	tg    *target      // target of a mapping
 	base  int          // mapping: where its entries begin in ents
 	kbase int          // mapping: where its keys begin in kbuf
-	start int          // alias: length of out when it began
 }
 
 const (
 	vSeq uint8 = iota
 	vMap
 	vAlias
+	// vMerged holds aliasDepth up while a value that came through a merged alias
+	// is written; unlike vAlias it is no level of its own.
+	vMerged
 )
 
 func (w *walker) value(n oneyaml.Node, tt reflect.Type) error {
@@ -315,7 +342,7 @@ func (w *walker) value(n oneyaml.Node, tt reflect.Type) error {
 			switch f := &stack[i]; f.kind {
 			case vMap:
 				w.ents, w.kbuf = w.ents[:f.base], w.kbuf[:f.kbase]
-			case vAlias:
+			case vAlias, vMerged:
 				w.aliasDepth--
 			}
 		}
@@ -330,8 +357,14 @@ func (w *walker) value(n oneyaml.Node, tt reflect.Type) error {
 func (w *walker) walk(n oneyaml.Node, tt reflect.Type, sp *[]vframe) error {
 	stack := *sp
 	defer func() { *sp = stack }()
+	merged := false // n came through a merged alias
 	for {
 		// Begin node n.
+		if merged {
+			merged = false
+			w.aliasDepth++
+			stack = append(stack, vframe{kind: vMerged})
+		}
 		if err := w.enter(); err != nil {
 			return err
 		}
@@ -343,6 +376,11 @@ func (w *walker) walk(n oneyaml.Node, tt reflect.Type, sp *[]vframe) error {
 			w.aliasNodes++
 			if w.aliasNodes > w.nodeBudget {
 				return &oneyaml.LimitError{Limit: oneyaml.LimitMaxAliasNodes, What: "alias expansion nodes", Max: w.nodeBudget}
+			}
+		}
+		if w.aliasDepth > 0 {
+			if err := w.charge(n); err != nil {
+				return err
 			}
 		}
 		opened := false
@@ -382,9 +420,8 @@ func (w *walker) walk(n oneyaml.Node, tt reflect.Type, sp *[]vframe) error {
 			if err != nil {
 				return err
 			}
-			// The alias is charged to the budget once it has been written.
 			w.aliasDepth++
-			stack = append(stack, vframe{kind: vAlias, start: len(w.out)})
+			stack = append(stack, vframe{kind: vAlias})
 			n = t
 			continue
 		default:
@@ -400,16 +437,13 @@ func (w *walker) walk(n oneyaml.Node, tt reflect.Type, sp *[]vframe) error {
 				return nil
 			}
 			f := &stack[len(stack)-1]
+			if f.kind == vMerged {
+				w.aliasDepth--
+				stack = stack[:len(stack)-1]
+				continue
+			}
 			if f.kind == vAlias {
 				w.aliasDepth--
-				if w.aliasDepth == 0 {
-					w.aliasBytes += len(w.out) - f.start
-					if w.aliasBytes > w.byteBudget {
-						stack = stack[:len(stack)-1]
-						w.depth--
-						return &oneyaml.LimitError{Limit: oneyaml.LimitMaxAliasBytes, What: "alias expansion bytes", Max: w.byteBudget}
-					}
-				}
 				stack = stack[:len(stack)-1]
 				w.depth--
 				continue
@@ -448,11 +482,30 @@ func (w *walker) walk(n oneyaml.Node, tt reflect.Type, sp *[]vframe) error {
 					}
 				}
 				n = e.v
+				merged = e.aliased && w.aliasDepth == 0
 			}
 			f.i++
 			break
 		}
 	}
+}
+
+// charge counts what node n costs against the alias byte bound. It is called for
+// each node reached through an alias, before any of its text is made.
+func (w *walker) charge(n oneyaml.Node) error { return w.spend(nodeCost(n)) }
+
+// chargeWritten counts what writing text as a JSON string makes of it beyond
+// what charge counted for node n: JSON escapes some characters to six bytes.
+func (w *walker) chargeWritten(n oneyaml.Node, text []byte) error {
+	return w.spend(max(0, jsonStringLen(text)-nodeCost(n)))
+}
+
+func (w *walker) spend(cost int) error {
+	if cost > w.byteBudget-w.aliasBytes {
+		return &oneyaml.LimitError{Limit: oneyaml.LimitMaxAliasBytes, What: "alias expansion bytes", Max: w.byteBudget}
+	}
+	w.aliasBytes += cost
+	return nil
 }
 
 func (w *walker) scalar(n oneyaml.Node, tg *target) error {
@@ -466,6 +519,15 @@ func (w *walker) scalar(n oneyaml.Node, tg *target) error {
 		}
 	} else if n.Style() == oneyaml.PlainStyle {
 		sv, _ = resolve(text, tagNone)
+	}
+	if w.aliasDepth > 0 && sv.kind == skStr {
+		out := text
+		if sv.own {
+			out = sv.str
+		}
+		if err := w.chargeWritten(n, out); err != nil {
+			return err
+		}
 	}
 	return w.writeScalar(sv, text, tg != nil && tg.kind == tgString)
 }
@@ -542,7 +604,7 @@ func (w *walker) collect(n oneyaml.Node, prio int32) error {
 		if err != nil {
 			return err
 		}
-		w.ents = append(w.ents, entry{ko: int32(ko), kl: int32(len(w.kbuf) - ko), prio: prio, idx: int32(len(w.ents)), kk: kk, v: v})
+		w.ents = append(w.ents, entry{ko: int32(ko), kl: int32(len(w.kbuf) - ko), prio: prio, idx: int32(len(w.ents)), kk: kk, v: v, aliased: w.aliasDepth > 0})
 	}
 	return nil
 }
@@ -567,11 +629,23 @@ func (w *walker) isMerge(k oneyaml.Node) bool {
 func (w *walker) merge(v oneyaml.Node) error {
 	one := func(m oneyaml.Node) error {
 		if m.Kind() == oneyaml.AliasNode {
+			if w.aliasDepth > 0 {
+				if err := w.charge(m); err != nil {
+					return err
+				}
+			}
 			t, err := w.target(m)
 			if err != nil {
 				return err
 			}
 			m = t
+			// What the merged mapping holds is reached through the alias, its own
+			// anchor and tag included.
+			if err := w.charge(m); err != nil {
+				return err
+			}
+			w.aliasDepth++
+			defer func() { w.aliasDepth-- }()
 			w.aliasNodes += m.Len()
 			if w.aliasNodes > w.nodeBudget {
 				return &oneyaml.LimitError{Limit: oneyaml.LimitMaxAliasNodes, What: "alias expansion nodes", Max: w.nodeBudget}
@@ -599,12 +673,23 @@ func (w *walker) merge(v oneyaml.Node) error {
 
 // key appends the JSON object key for key node k to kbuf.
 func (w *walker) key(k oneyaml.Node) (skind, error) {
+	aliased := w.aliasDepth > 0
 	if k.Kind() == oneyaml.AliasNode {
+		if aliased {
+			if err := w.charge(k); err != nil {
+				return 0, err
+			}
+		}
 		t, err := w.target(k)
 		if err != nil {
 			return 0, err
 		}
-		k = t
+		k, aliased = t, true
+	}
+	if aliased {
+		if err := w.charge(k); err != nil {
+			return 0, err
+		}
 	}
 	if k.Kind() != oneyaml.ScalarNode {
 		return 0, fmt.Errorf("invalid map key: a %s cannot be a key", k.Kind())
@@ -624,6 +709,11 @@ func (w *walker) key(k oneyaml.Node) (skind, error) {
 	case skStr:
 		if sv.own {
 			text = sv.str
+		}
+		if aliased {
+			if err := w.chargeWritten(k, text); err != nil {
+				return 0, err
+			}
 		}
 		w.kbuf = append(w.kbuf, text...)
 	case skInt:

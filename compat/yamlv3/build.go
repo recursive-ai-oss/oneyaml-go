@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -40,10 +41,138 @@ func init() {
 	)
 }
 
+// callGiven is callHook for a node the program already has, the one a Node.Decode
+// is reading: it is handed on as it is, so that nothing is built again at every
+// level of a type that reads its own children, and what the method changes is
+// seen by what reads the node next, as in yaml.v3.
+func callGiven(inst any, n, doc *Node, ref bind.NodeRef) error {
+	switch x := inst.(type) {
+	case *Node:
+		if doc != nil {
+			n = doc
+		}
+		*x = *n
+		return nil
+	case Unmarshaler:
+		// A decode the method makes from the node is charged to the call the node
+		// belongs to. A node of this call says so already, and is not written to.
+		if n.hook != nil && n.hook.scope.Spend() == ref.Scope.Spend() {
+			return softened(x.UnmarshalYAML(n))
+		}
+		// A tree the program holds enters its first method: the method is given a
+		// copy of the subtree whose nodes all belong to this call, so that reading
+		// a tree the program shares between goroutines writes nothing to it, and
+		// every decode the method makes from any of them is charged here. What the
+		// method changes on the node it is given is written back.
+		c, copies := markedCopy(n, &hookCall{cfg: ref.Cfg, scope: ref.Scope})
+		before := *c
+		before.Content = slices.Clone(c.Content)
+		err := x.UnmarshalYAML(c)
+		if !sameFields(c, &before) {
+			writeBack(n, c, &before, copies)
+		}
+		return softened(err)
+	case obsoleteUnmarshaler:
+		return softened(x.UnmarshalYAML(obsoleteDecode(n, ref)))
+	}
+	return fmt.Errorf("yaml: internal: %T cannot take a node", inst)
+}
+
+// markedCopy copies the tree below n, each node marked as part of the call hook,
+// and returns the copy of each node. A node an alias names is copied only
+// when it is part of the tree: following an alias out of it is the program's own
+// doing.
+func markedCopy(n *Node, hook *hookCall) (*Node, map[*Node]*Node) {
+	copies := map[*Node]*Node{}
+	var work []*Node // copies whose Content still holds originals
+	dup := func(x *Node) *Node {
+		if x == nil {
+			return nil
+		}
+		c, ok := copies[x]
+		if !ok {
+			c = new(Node)
+			*c = *x
+			c.hook = hook
+			copies[x] = c
+			if x.Content != nil {
+				c.Content = slices.Clone(x.Content)
+				work = append(work, c)
+			}
+		}
+		return c
+	}
+	root := dup(n)
+	for len(work) > 0 {
+		c := work[len(work)-1]
+		work = work[:len(work)-1]
+		for i, x := range c.Content {
+			c.Content[i] = dup(x)
+		}
+	}
+	for _, c := range copies {
+		if t, ok := copies[c.Alias]; ok {
+			c.Alias = t
+		}
+	}
+	return root, copies
+}
+
+// writeBack gives n what a method changed on its copy c, which held before when
+// the method was called. Copies still in place go back to their originals.
+func writeBack(n, c, before *Node, copies map[*Node]*Node) {
+	back := make(map[*Node]*Node, len(copies))
+	for o, x := range copies {
+		back[x] = o
+	}
+	original := func(x *Node) *Node {
+		if o, ok := back[x]; ok {
+			return o
+		}
+		return x
+	}
+	v := *c
+	v.hook, v.Alias = n.hook, original(c.Alias)
+	if slices.Equal(c.Content, before.Content) {
+		v.Content = n.Content
+	} else {
+		v.Content = slices.Clone(c.Content)
+		for i, x := range v.Content {
+			v.Content[i] = original(x)
+		}
+	}
+	*n = v
+}
+
+// sameFields reports whether two Nodes hold the same, their hook calls aside.
+func sameFields(a, b *Node) bool {
+	return a.Kind == b.Kind && a.Style == b.Style && a.Tag == b.Tag && a.Value == b.Value && a.Anchor == b.Anchor &&
+		a.Alias == b.Alias && slices.Equal(a.Content, b.Content) &&
+		a.HeadComment == b.HeadComment && a.LineComment == b.LineComment && a.FootComment == b.FootComment &&
+		a.Line == b.Line && a.Column == b.Column
+}
+
+// obsoleteDecode is the function a type of the older style decodes n with.
+func obsoleteDecode(n *Node, ref bind.NodeRef) func(interface{}) error {
+	return func(v interface{}) error {
+		cfg := ref.Cfg
+		if ref.Scope.Spend() == nil {
+			// The method kept this function past its call: a later decode starts its
+			// own budget.
+			cfg.Spend = nil
+		}
+		return n.decode(v, cfg)
+	}
+}
+
 // callHook hands the node of a value to the type that reads its own node: a
 // *Node takes it whole, an Unmarshaler is passed it, and the older function
 // style gets a function that decodes it into whatever it is given.
 func callHook(inst any, ref bind.NodeRef) error {
+	if n, ok := ref.Given.(*Node); ok {
+		doc, _ := ref.GivenDoc.(*Node)
+		return callGiven(inst, n, doc, ref)
+	}
 	switch x := inst.(type) {
 	case *Node:
 		n, err := buildNode(ref, ref.Root, nil)
@@ -65,15 +194,7 @@ func callHook(inst any, ref bind.NodeRef) error {
 		if err != nil {
 			return err
 		}
-		return softened(x.UnmarshalYAML(func(v interface{}) error {
-			cfg := ref.Cfg
-			if ref.Scope.Spend() == nil {
-				// The method kept this function past its call: a later decode
-				// starts its own budget.
-				cfg.Spend = nil
-			}
-			return n.decode(v, cfg)
-		}))
+		return softened(x.UnmarshalYAML(obsoleteDecode(n, ref)))
 	}
 	return foreignHookError(inst)
 }
@@ -235,6 +356,56 @@ type buildShared struct {
 	// went back to an earlier part of the document (unsorted).
 	unsorted bool
 	spans    [][2]int32
+	// kept holds the comments of the subtrees that aliases have brought in, so
+	// that each is read once however often it is built, and texts gives equal
+	// comments one string. Only strings are shared: a hook may write to its Nodes.
+	kept  map[keptAt][]nodeComments
+	texts map[string]string
+	read  *commentMemo
+	lines lineSpans // see builder.lineOf
+	text  []byte    // reused by gapComments
+}
+
+// keptAt names a source node.
+type keptAt struct {
+	start, end int
+	kind       cst.Kind
+}
+
+type nodeComments struct{ head, line, foot string }
+
+// preorder calls f for n and every node of its Content, in order.
+func preorder(n *Node, f func(*Node)) {
+	for stack := []*Node{n}; len(stack) > 0; {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		f(x)
+		for i := len(x.Content) - 1; i >= 0; i-- {
+			stack = append(stack, x.Content[i])
+		}
+	}
+}
+
+func (sh *buildShared) keep(at keptAt, root *Node) {
+	if sh.kept == nil {
+		sh.kept, sh.texts = map[keptAt][]nodeComments{}, map[string]string{}
+	}
+	shared := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		if t, ok := sh.texts[s]; ok {
+			return t
+		}
+		sh.texts[s] = s
+		return s
+	}
+	var all []nodeComments
+	preorder(root, func(n *Node) {
+		n.HeadComment, n.LineComment, n.FootComment = shared(n.HeadComment), shared(n.LineComment), shared(n.FootComment)
+		all = append(all, nodeComments{n.HeadComment, n.LineComment, n.FootComment})
+	})
+	sh.kept[at] = all
 }
 
 func sharedFor(ref bind.NodeRef) *buildShared {
@@ -278,7 +449,16 @@ type builder struct {
 func buildNode(ref bind.NodeRef, doc bool, hook *hookCall) (*Node, error) {
 	sh := sharedFor(ref)
 	b := &builder{ref: ref, sh: sh, li: &sh.li, hook: hook}
-	b.initComments()
+	var at keptAt
+	var kept []nodeComments
+	if ref.Replayed {
+		nd := &ref.Tree.Nodes[ref.Node]
+		at = keptAt{int(ref.Tree.FullStart(ref.Node)), int(nd.End), nd.Kind}
+		kept = sh.kept[at]
+	}
+	if kept == nil {
+		b.initComments()
+	}
 	if err := b.predefine(); err != nil {
 		return nil, err
 	}
@@ -287,6 +467,16 @@ func buildNode(ref bind.NodeRef, doc bool, hook *hookCall) (*Node, error) {
 	root, err := b.build(ref.Tree, ref.Node, ref.Tags)
 	if err != nil {
 		return nil, err
+	}
+	switch {
+	case kept != nil:
+		i := 0
+		preorder(root, func(n *Node) {
+			n.HeadComment, n.LineComment, n.FootComment = kept[i].head, kept[i].line, kept[i].foot
+			i++
+		})
+	case ref.Replayed && b.cs.on:
+		sh.keep(at, root)
 	}
 	if !doc {
 		return root, nil

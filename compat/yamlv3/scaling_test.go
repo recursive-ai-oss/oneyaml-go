@@ -97,3 +97,25 @@ func TestLineCursorGoingBack(t *testing.T) {
 		t.Fatalf("1000 backward questions walked %d bytes", got)
 	}
 }
+
+// The line a node stands on is found once, not once for each node on it: a long
+// line of many nodes in a commented file is read a few times over, however long.
+func TestCommentsOnALongLineAreLinear(t *testing.T) {
+	for _, src := range []string{
+		"[" + strings.Repeat("a, ", 20_000) + "a] # c\n",
+		"{" + strings.Repeat("k: v, ", 10_000) + "z: v} # c\n",
+		"- " + strings.Repeat("[", 1000) + strings.Repeat("a, ", 10_000) + strings.Repeat("]", 1000) + " # c\n",
+	} {
+		var counter atomic.Int64
+		stepCount = &counter
+		var n Node
+		err := Unmarshal([]byte(src), &n)
+		stepCount = nil
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := counter.Load(); got > int64(8*len(src)) {
+			t.Errorf("walked %d bytes of a text of %d", got, len(src))
+		}
+	}
+}

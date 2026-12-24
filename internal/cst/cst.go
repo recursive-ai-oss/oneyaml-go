@@ -92,6 +92,13 @@ type Tree struct {
 
 // Build parses src and returns its tree. maxDepth is passed to the parser.
 func Build(t *Tree, src []byte, maxDepth int) error {
+	_, err := BuildCounted(t, src, maxDepth)
+	return err
+}
+
+// BuildCounted is Build, and also returns the parser's Written count: the
+// written-out length of the tags under declared %TAG handles.
+func BuildCounted(t *Tree, src []byte, maxDepth int) (tagText int, err error) {
 	var b Builder
 	b.ResetWhole(t, src)
 	p := parse.New(src, maxDepth)
@@ -99,10 +106,10 @@ func Build(t *Tree, src []byte, maxDepth int) error {
 		ev, err := p.Next()
 		if err == io.EOF {
 			b.Finish()
-			return nil
+			return p.Written(), nil
 		}
 		if err != nil {
-			return err
+			return 0, err
 		}
 		b.Event(&ev)
 	}

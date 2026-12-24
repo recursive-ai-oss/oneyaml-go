@@ -10,6 +10,7 @@ import (
 
 	oneyaml "oneyaml.dev/go"
 	"oneyaml.dev/go/internal/bind"
+	"oneyaml.dev/go/internal/compatopt"
 	"oneyaml.dev/go/internal/parse"
 	"oneyaml.dev/go/internal/scan"
 )
@@ -28,6 +29,12 @@ func (n *Node) Decode(v interface{}) error {
 		Dialect: bind.DialectV3, MergeKeys: true, MaxDepth: l.MaxDepth,
 		MaxAliasNodes: l.MaxAliasNodes, MaxAliasBytes: l.MaxAliasBytes, AliasRatio: 10,
 		MaxNumberDigits: l.MaxNumberDigits,
+	}
+	if m := compatopt.TestMaxAliasNodes; m > 0 {
+		cfg.MaxAliasNodes, cfg.ExactNodes = m, true
+	}
+	if m := compatopt.TestMaxAliasBytes; m > 0 {
+		cfg.MaxAliasBytes, cfg.ExactBytes = m, true
 	}
 	if n != nil && n.hook != nil {
 		// The node was handed to a type that reads its own node, which now decodes
@@ -65,20 +72,13 @@ func (n *Node) decode(out interface{}, cfg bind.Config) error {
 	if cfg.Spend == nil {
 		// A decode started from a hook keeps the size of the document it came from,
 		// which the alias budget is measured against.
-		cfg.InputBytes = len(in.src)
+		cfg.InputBytes = textSize(n)
 	}
 	b := bind.New(cfg)
 	b.Reset(in, cfg)
 	ok, err := b.NextDocument()
 	if err == nil && ok {
-		for _, evs := range in.prelude {
-			if err = b.Predefine(evs); err != nil {
-				break
-			}
-		}
-		if err == nil {
-			err = b.Decode(reflect.ValueOf(t).Elem())
-		}
+		err = b.Decode(reflect.ValueOf(t).Elem())
 	}
 	if err != nil {
 		return in.convert(err)
@@ -124,21 +124,29 @@ func (in *nodeInput) convert(err error) error {
 // nodeInput feeds the events of a Node tree to the binder, so a Node is decoded
 // by the same code as text is. Every event takes one byte of a synthetic source
 // (so that offsets are unique and identify the node an event came from); the
-// text of an anchor, alias or tag follows its event's byte.
+// text of an anchor, alias or tag follows its event's byte. Values are not
+// copied there, and events are made as they are asked for: a type that reads its
+// own node is given the Node itself, and what is below it is never walked.
 type nodeInput struct {
 	src    []byte
-	byOff  []*Node
-	events []parse.Event
+	byOff  map[int]*Node // the node of the event at an offset
+	events []parse.Event // made and not yet read, from pos on
 	pos    int
 
-	ids      map[*Node]int
-	defined  map[*Node]bool
-	open     map[*Node]bool
-	external []*Node
-	seenExt  map[*Node]bool
-	prelude  [][]parse.Event
-	// owner is the external node whose definition is being generated: it always
-	// carries an anchor.
+	root, doc *Node // the node to read, and the document node around it, if any
+	begun     bool  // the root's first event has been made
+	done      bool
+	stack     []genFrame
+
+	ids     map[*Node]int
+	byID    []*Node
+	defined map[*Node]bool
+	open    map[*Node]bool
+	// deps collects, while the events of an anchored node are made, the alias
+	// targets that have to be defined before them.
+	deps []*Node
+	// owner is the node whose definition is being made: it always carries an
+	// anchor.
 	owner *Node
 
 	// maxDepth bounds the nesting of the tree, maxExtra the nodes written again
@@ -155,89 +163,68 @@ func newNodeInput(root *Node, maxDepth, maxExtra int) (*nodeInput, error) {
 	if maxDepth <= 0 || maxDepth > hardNodeDepth {
 		maxDepth = hardNodeDepth
 	}
-	in := &nodeInput{ids: map[*Node]int{}, defined: map[*Node]bool{}, open: map[*Node]bool{}, seenExt: map[*Node]bool{},
-		seen: map[*Node]bool{}, maxDepth: maxDepth, maxExtra: maxExtra}
+	in := &nodeInput{byOff: map[int]*Node{}, ids: map[*Node]int{}, defined: map[*Node]bool{}, open: map[*Node]bool{},
+		seen: map[*Node]bool{}, maxDepth: maxDepth, maxExtra: maxExtra, root: root}
 	in.put(parse.Event{Kind: parse.StreamStart}, nil)
 	in.put(parse.Event{Kind: parse.DocumentStart}, nil)
-	top := root
 	if root.Kind == DocumentNode {
 		if len(root.Content) != 1 {
 			// A document with no single root has nothing to decode.
 			in.events = in.events[:1]
 			in.put(parse.Event{Kind: parse.StreamEnd}, nil)
+			in.done = true
 			return in, nil
 		}
-		top = root.Content[0]
-		if top == nil {
+		in.doc, in.root = root, root.Content[0]
+		if in.root == nil {
 			return nil, errors.New("yaml: cannot decode a nil node")
-		}
-	}
-	evs, err := in.gen(top)
-	if err != nil {
-		return nil, err
-	}
-	in.events = append(in.events, evs...)
-	in.put(parse.Event{Kind: parse.DocumentEnd}, nil)
-	in.put(parse.Event{Kind: parse.StreamEnd}, nil)
-	ext := in.external
-	in.external = nil
-	for _, t := range ext {
-		if err := in.define(t); err != nil {
-			return nil, err
 		}
 	}
 	return in, nil
 }
 
-// define adds the events of an anchored node outside the tree being decoded to
-// the prelude, after those of the nodes it needs itself.
-func (in *nodeInput) define(t *Node) error {
-	if in.seenExt[t] {
-		return nil
+// textSize is the text the tree below n holds, the measure the alias budget of a
+// decode of a program's own Node grows with. Aliases are not followed.
+func textSize(n *Node) int {
+	if n == nil {
+		return 0
 	}
-	in.seenExt[t] = true
-	before := len(in.external)
-	saveOpen, saveDef, saveOwner := in.open, in.defined, in.owner
-	in.open, in.defined, in.owner = map[*Node]bool{}, map[*Node]bool{}, t
-	evs, err := in.gen(t)
-	in.open, in.defined, in.owner = saveOpen, saveDef, saveOwner
-	if err != nil {
-		return err
-	}
-	need := in.external[before:]
-	in.external = in.external[:before]
-	for _, d := range need {
-		if err := in.define(d); err != nil {
-			return err
+	size, seen := 0, map[*Node]bool{n: true}
+	for stack := []*Node{n}; len(stack) > 0; {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		size += 1 + len(x.Value) + len(x.Anchor) + len(x.Tag)
+		for _, c := range x.Content {
+			if c != nil && !seen[c] {
+				seen[c] = true
+				stack = append(stack, c)
+			}
 		}
 	}
-	in.prelude = append(in.prelude, evs)
-	return nil
+	return size
 }
 
 func (in *nodeInput) id(n *Node) int {
 	if id, ok := in.ids[n]; ok {
 		return id
 	}
-	id := len(in.ids) + 1
+	in.byID = append(in.byID, n)
+	id := len(in.byID)
 	in.ids[n] = id
 	return id
 }
 
 // put adds an event and returns it. The event takes one byte of the synthetic
-// source, or the text given: a plain scalar keeps its own text there, as the
-// binder reads a merge key from the source.
+// source, or the text given.
 func (in *nodeInput) put(ev parse.Event, n *Node, text ...string) *parse.Event {
 	ev.Start = len(in.src)
 	if len(text) == 1 && text[0] != "" {
 		in.src = append(in.src, text[0]...)
-		in.byOff = append(in.byOff, n)
-		for i := 1; i < len(text[0]); i++ {
-			in.byOff = append(in.byOff, nil)
-		}
 	} else {
 		in.src = append(in.src, '\n')
-		in.byOff = append(in.byOff, n)
+	}
+	if n != nil {
+		in.byOff[ev.Start] = n
 	}
 	ev.End = len(in.src)
 	in.events = append(in.events, ev)
@@ -248,14 +235,11 @@ func (in *nodeInput) put(ev parse.Event, n *Node, text ...string) *parse.Event {
 func (in *nodeInput) text(s string) (int, int) {
 	start := len(in.src)
 	in.src = append(in.src, s...)
-	for range s {
-		in.byOff = append(in.byOff, nil)
-	}
 	return start, len(in.src)
 }
 
 func (in *nodeInput) line(off int) int {
-	if off >= 0 && off < len(in.byOff) && in.byOff[off] != nil {
+	if in.byOff[off] != nil {
 		return in.byOff[off].Line
 	}
 	return 0
@@ -266,83 +250,135 @@ type genFrame struct {
 	i int
 }
 
-// gen returns the events of the tree below n. Nodes already defined in the
-// stream, or being defined, may be aliased; any other alias target is noted as
-// external.
-func (in *nodeInput) gen(n *Node) ([]parse.Event, error) {
-	// Events are built in a scratch slice so that put's bookkeeping, which appends
-	// to in.events, does not mix prelude events into the main stream.
-	saved := in.events
-	in.events = nil
-	defer func() { in.events = saved }()
-	var stack []genFrame
-	emit := func(c *Node) error {
-		if c == nil {
-			return errors.New("yaml: cannot decode a nil node")
-		}
-		switch c.Kind {
-		case ScalarNode, AliasNode:
-			if _, err := in.leaf(c); err != nil {
-				return err
-			}
-			if c.Kind == ScalarNode && c.Anchor != "" {
-				in.defined[c] = true
-			}
-		case SequenceNode, MappingNode:
-			if in.open[c] {
-				return errors.New("yaml: cannot decode a node that contains itself")
-			}
-			if len(stack) >= in.maxDepth {
-				return &oneyaml.LimitError{Limit: oneyaml.LimitMaxDepth, What: "depth", Max: in.maxDepth}
-			}
-			if in.seen[c] {
-				// The same node under a second parent is written out again.
-				in.extra += 1 + len(c.Content)
-				if in.maxExtra > 0 && in.extra > in.maxExtra {
-					return &oneyaml.LimitError{Limit: oneyaml.LimitMaxAliasNodes, What: "alias expansion nodes", Max: in.maxExtra}
-				}
-			}
-			in.seen[c] = true
-			k := parse.SequenceStart
-			if c.Kind == MappingNode {
-				k = parse.MappingStart
-			}
-			ev := in.put(parse.Event{Kind: k, Flow: c.Style&FlowStyle != 0}, c)
-			if c.Anchor != "" || c == in.owner {
-				ev.AnchorStart, ev.AnchorEnd = in.text(strconv.Itoa(in.id(c)))
-			}
-			in.open[c] = true
-			stack = append(stack, genFrame{n: c})
-		default:
-			return fmt.Errorf("yaml: cannot decode node with unknown kind %d", c.Kind)
-		}
-		return nil
+func errCycle() error { return errors.New("yaml: cannot decode a node that contains itself") }
+
+// emit makes the first event of c, and opens it if it is a collection.
+func (in *nodeInput) emit(c *Node) error {
+	if c == nil {
+		return errors.New("yaml: cannot decode a nil node")
 	}
-	if err := emit(n); err != nil {
-		return nil, err
+	switch c.Kind {
+	case ScalarNode, AliasNode:
+		if _, err := in.leaf(c); err != nil {
+			return err
+		}
+		if c.Kind == ScalarNode && c.Anchor != "" {
+			in.defined[c] = true
+		}
+	case SequenceNode, MappingNode:
+		if in.open[c] {
+			return errCycle()
+		}
+		if len(in.stack) >= in.maxDepth {
+			return &oneyaml.LimitError{Limit: oneyaml.LimitMaxDepth, What: "depth", Max: in.maxDepth}
+		}
+		if in.seen[c] {
+			// The same node under a second parent is written out again.
+			in.extra += 1 + len(c.Content)
+			if in.maxExtra > 0 && in.extra > in.maxExtra {
+				return &oneyaml.LimitError{Limit: oneyaml.LimitMaxAliasNodes, What: "alias expansion nodes", Max: in.maxExtra}
+			}
+		}
+		in.seen[c] = true
+		k := parse.SequenceStart
+		if c.Kind == MappingNode {
+			k = parse.MappingStart
+		}
+		ev := in.put(parse.Event{Kind: k, Flow: c.Style&FlowStyle != 0, VersionMajor: 1}, c)
+		if c.Anchor != "" || c == in.owner {
+			ev.AnchorStart, ev.AnchorEnd = in.text(strconv.Itoa(in.id(c)))
+		}
+		in.open[c] = true
+		in.stack = append(in.stack, genFrame{n: c})
+	default:
+		return fmt.Errorf("yaml: cannot decode node with unknown kind %d", c.Kind)
 	}
-	for len(stack) > 0 {
-		f := &stack[len(stack)-1]
-		if f.i < len(f.n.Content) {
-			c := f.n.Content[f.i]
-			f.i++
-			if err := emit(c); err != nil {
+	return nil
+}
+
+// step makes the next event below the innermost open collection, or its end.
+func (in *nodeInput) step() error {
+	f := &in.stack[len(in.stack)-1]
+	if f.i < len(f.n.Content) {
+		c := f.n.Content[f.i]
+		f.i++
+		return in.emit(c)
+	}
+	k := parse.SequenceEnd
+	if f.n.Kind == MappingNode {
+		k = parse.MappingEnd
+	}
+	in.put(parse.Event{Kind: k}, f.n)
+	delete(in.open, f.n)
+	if f.n.Anchor != "" {
+		in.defined[f.n] = true
+	}
+	in.stack = in.stack[:len(in.stack)-1]
+	return nil
+}
+
+// SkipNode leaves out what is below the collection just started.
+func (in *nodeInput) SkipNode() {
+	if len(in.stack) > 0 {
+		f := &in.stack[len(in.stack)-1]
+		f.i = len(f.n.Content)
+	}
+}
+
+// Anchored makes the events of the anchored node of this name, after those of the
+// anchored nodes it needs that have does not report.
+func (in *nodeInput) Anchored(name []byte, have func([]byte) bool) ([][]parse.Event, error) {
+	id, err := strconv.Atoi(string(name))
+	if err != nil || id < 1 || id > len(in.byID) {
+		return nil, nil // the binder reports the alias
+	}
+	saved, stack, open, defined, owner, pos := in.events, in.stack, in.open, in.defined, in.owner, in.pos
+	defer func() {
+		in.events, in.stack, in.open, in.defined, in.owner, in.pos = saved, stack, open, defined, owner, pos
+	}()
+	type task struct {
+		n      *Node
+		events []parse.Event
+	}
+	var out [][]parse.Event
+	// Depth first without recursion: a node is made, then what it needs, and it
+	// is put out when those have been.
+	making := map[*Node]bool{}
+	made := map[*Node]bool{}
+	work := []task{{n: in.byID[id-1]}}
+	for len(work) > 0 {
+		t := &work[len(work)-1]
+		switch {
+		case t.events != nil:
+			out = append(out, t.events)
+			made[t.n] = true
+			delete(making, t.n)
+			work = work[:len(work)-1]
+			continue
+		case made[t.n]:
+			work = work[:len(work)-1]
+			continue
+		case open[t.n] || making[t.n]:
+			return nil, errCycle()
+		}
+		making[t.n] = true
+		in.events, in.pos, in.stack, in.deps = nil, 0, nil, nil
+		in.open, in.defined, in.owner = map[*Node]bool{}, map[*Node]bool{}, t.n
+		if err := in.emit(t.n); err != nil {
+			return nil, err
+		}
+		for len(in.stack) > 0 {
+			if err := in.step(); err != nil {
 				return nil, err
 			}
-			continue
 		}
-		k := parse.SequenceEnd
-		if f.n.Kind == MappingNode {
-			k = parse.MappingEnd
+		t.events = in.events
+		for _, d := range in.deps {
+			if !made[d] && !have(strconv.AppendInt(nil, int64(in.id(d)), 10)) {
+				work = append(work, task{n: d})
+			}
 		}
-		in.put(parse.Event{Kind: k}, f.n)
-		delete(in.open, f.n)
-		if f.n.Anchor != "" {
-			in.defined[f.n] = true
-		}
-		stack = stack[:len(stack)-1]
 	}
-	out := in.events
 	return out, nil
 }
 
@@ -353,26 +389,21 @@ func (in *nodeInput) leaf(c *Node) (*parse.Event, error) {
 		if t == nil {
 			return nil, fmt.Errorf("yaml: unknown anchor '%s' referenced", c.Value)
 		}
-		ev := in.put(parse.Event{Kind: parse.Alias}, c)
 		// The event's span is "*name", which the binder reads the name from.
-		in.src = in.src[:ev.Start]
-		in.byOff = in.byOff[:ev.Start]
 		start, end := in.text("*" + strconv.Itoa(in.id(t)))
-		for len(in.byOff) < len(in.src) {
-			in.byOff = append(in.byOff, nil)
-		}
 		in.byOff[start] = c
-		ev.Start, ev.End = start, end
-		if !in.defined[t] && !in.open[t] && !in.seenExt[t] {
-			in.external = append(in.external, t)
+		if !in.defined[t] && !in.open[t] {
+			in.deps = append(in.deps, t)
 		}
-		return ev, nil
+		in.events = append(in.events, parse.Event{Kind: parse.Alias, Start: start, End: end})
+		return &in.events[len(in.events)-1], nil
 	}
 	var ev *parse.Event
-	if c.Style&(DoubleQuotedStyle|SingleQuotedStyle|LiteralStyle|FoldedStyle) == 0 && !strings.ContainsAny(c.Value, "\r\n") {
-		ev = in.put(parse.Event{Kind: parse.Scalar}, c, c.Value)
+	if len(c.Value) <= 2 && c.Style&(DoubleQuotedStyle|SingleQuotedStyle|LiteralStyle|FoldedStyle) == 0 && !strings.ContainsAny(c.Value, "\r\n") {
+		// The binder reads a merge key from the source.
+		ev = in.put(parse.Event{Kind: parse.Scalar, VersionMajor: 1}, c, c.Value)
 	} else {
-		ev = in.put(parse.Event{Kind: parse.Scalar}, c)
+		ev = in.put(parse.Event{Kind: parse.Scalar, VersionMajor: 1}, c)
 	}
 	switch {
 	case c.Style&DoubleQuotedStyle != 0:
@@ -397,6 +428,24 @@ func (in *nodeInput) leaf(c *Node) (*parse.Event, error) {
 
 // Next implements bind.Input.
 func (in *nodeInput) Next() (parse.Event, error) {
+	if in.pos >= len(in.events) && !in.done {
+		in.events, in.pos = in.events[:0], 0
+		var err error
+		switch {
+		case !in.begun:
+			in.begun = true
+			err = in.emit(in.root)
+		case len(in.stack) > 0:
+			err = in.step()
+		default:
+			in.done = true
+			in.put(parse.Event{Kind: parse.DocumentEnd}, nil)
+			in.put(parse.Event{Kind: parse.StreamEnd}, nil)
+		}
+		if err != nil {
+			return parse.Event{}, err
+		}
+	}
 	if in.pos >= len(in.events) {
 		return parse.Event{}, io.EOF
 	}
@@ -408,13 +457,50 @@ func (in *nodeInput) Next() (parse.Event, error) {
 // Source implements bind.Input.
 func (in *nodeInput) Source() []byte { return in.src }
 
+// NodeRef implements bind.NodeSource: a type that reads its own node is given
+// the Node that is being read, as yaml.v3 does.
+func (in *nodeInput) NodeRef(ev *parse.Event) (bind.NodeRef, bool) {
+	n := in.byOff[ev.Start]
+	if n == nil {
+		return bind.NodeRef{}, false
+	}
+	if n.Kind == AliasNode {
+		n = n.Alias
+	}
+	ref := bind.NodeRef{Given: n}
+	if n == in.root && in.doc != nil {
+		ref.GivenDoc = in.doc
+	}
+	return ref, true
+}
+
+// Cost implements bind.Input: the text of a Node is in its fields.
+func (in *nodeInput) Cost(ev *parse.Event) int {
+	if ev.Kind == parse.Alias {
+		return parse.NodeCost(ev.End-ev.Start-1, 0, 0, 0)
+	}
+	n := in.byOff[ev.Start]
+	if n == nil {
+		return 0
+	}
+	value := 0
+	if ev.Kind == parse.Scalar {
+		value = len(n.Value)
+	}
+	tag := max(len(n.Tag), ev.TagEnd-ev.TagStart)
+	return parse.NodeCost(value, len(n.Anchor), tag, tag)
+}
+
 // AppendScalar implements bind.Input.
 func (in *nodeInput) AppendScalar(dst []byte, ev *parse.Event) ([]byte, error) {
-	if ev.Start < len(in.byOff) && in.byOff[ev.Start] != nil {
+	if in.byOff[ev.Start] != nil {
 		return append(dst, in.byOff[ev.Start].Value...), nil
 	}
 	return dst, nil
 }
+
+// TagLen implements bind.Input: a Node holds its tag written out already.
+func (in *nodeInput) TagLen(int, int, int) int { return 0 }
 
 // AppendTag implements bind.Input.
 func (in *nodeInput) AppendTag(dst []byte, ev *parse.Event) ([]byte, error) {

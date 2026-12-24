@@ -340,6 +340,12 @@ func (n Node) AliasName() string {
 }
 
 // Target returns the node an alias refers to; for any other node it returns n.
+//
+// Following aliases yourself can repeat text without limit: the limits bound what
+// one call reads through aliases, and Target hands you a node, not text. A small
+// input can name a long value many times. One call of Value, Anchor,
+// TagAsWritten, ExplicitTag or Tag returns at most one node's text; count what you
+// keep when the input is not yours.
 func (n Node) Target() Node {
 	nd := n.nd()
 	if nd == nil || nd.Kind != cst.Alias {

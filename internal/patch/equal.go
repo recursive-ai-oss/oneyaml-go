@@ -2,6 +2,7 @@ package patch
 
 import (
 	"errors"
+	"math"
 
 	"oneyaml.dev/go/internal/cst"
 	"oneyaml.dev/go/internal/edit"
@@ -23,7 +24,11 @@ const hardCap = 1 << 24
 //     (!!str, !!int, !!float, !!bool, !!null) decides the type of the scalar it is on.
 //
 // maxNodes bounds the nodes visited below aliases (0 means a large fixed bound).
-func Equal(c *edit.Ctx, n int32, v *edit.Value, maxNodes int) (bool, error) {
+//
+// Text reached through an alias is brought in again, so its cost is added to
+// *spent before it is read, and going past maxBytes (0: no bound) is a
+// BudgetError. The nodes visited below aliases are added to *below.
+func Equal(c *edit.Ctx, n int32, v *edit.Value, maxNodes, maxBytes int, spent, below *int) (bool, error) {
 	if maxNodes <= 0 {
 		maxNodes = hardCap
 	}
@@ -34,12 +39,28 @@ func Equal(c *edit.Ctx, n int32, v *edit.Value, maxNodes int) (bool, error) {
 	}
 	t, src := c.T, c.Src
 	var scratch []byte
+	var tags edit.Tags
+	charge := func(n int32) error {
+		cost := tags.NodeCost(t, src, n)
+		*spent += min(cost, math.MaxInt-*spent)
+		if maxBytes > 0 && *spent > maxBytes {
+			return &BudgetError{What: "bytes", Max: maxBytes}
+		}
+		return nil
+	}
 	work := []pair{{n, v, false}}
 	visited := 0
+	defer func() { *below += visited }()
 	for len(work) > 0 {
 		p := work[len(work)-1]
 		work = work[:len(work)-1]
 		cur := p.n
+		if p.alias && t.Nodes[cur].Kind == cst.Alias {
+			// An alias below an aliased node brings its own name in again.
+			if err := charge(cur); err != nil {
+				return false, err
+			}
+		}
 		for hops := 0; t.Nodes[cur].Kind == cst.Alias; hops++ {
 			a := c.AnchorOf(cur)
 			if a == 0 {
@@ -56,12 +77,15 @@ func Equal(c *edit.Ctx, n int32, v *edit.Value, maxNodes int) (bool, error) {
 			if visited > maxNodes {
 				return false, ErrBudget
 			}
+			if err := charge(cur); err != nil {
+				return false, err
+			}
 		}
 		nd := &t.Nodes[cur]
 		switch nd.Kind {
 		case cst.Scalar:
 			scratch = edit.DecodeScalar(scratch[:0], t, src, cur)
-			k := edit.ScalarKind(t, src, cur, scratch)
+			k := tags.ScalarKind(t, src, cur, scratch)
 			if k != p.v.Kind {
 				return false, nil
 			}
@@ -110,8 +134,18 @@ func Equal(c *edit.Ctx, n int32, v *edit.Value, maxNodes int) (bool, error) {
 				if t.Nodes[kn].Kind != cst.Scalar {
 					return false, nil
 				}
+				if p.alias || kn != k {
+					if p.alias && kn != k {
+						if err := charge(k); err != nil {
+							return false, err
+						}
+					}
+					if err := charge(kn); err != nil {
+						return false, err
+					}
+				}
 				scratch = edit.DecodeScalar(scratch[:0], t, src, kn)
-				if edit.ScalarKind(t, src, kn, scratch) != edit.String {
+				if tags.ScalarKind(t, src, kn, scratch) != edit.String {
 					return false, nil
 				}
 				j := -1
